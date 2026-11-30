@@ -238,14 +238,19 @@ def cmd_list(ctx):
     use = core.usage(st, names, ctx.fresh) if ctx.json else board_usage(st, names, ctx.fresh)
     here, why = core.resolve(st)
     running = core.running_profiles()
+    nxt = core.auto_next(st, {n: u for n, u in use.items() if isinstance(u, dict)})
     if ctx.json:
         out = []
         for n, a in st["accounts"].items():
             u = use.get(n)
+            is_next = bool(nxt) and nxt[0] == n
             out.append({"name": n, "email": a.get("email"), "org": a.get("org"), "plan": a.get("plan"),
                         "active": n == st["default"], "here": n == here, "paused": a.get("paused", False),
                         "main": a.get("main", False), "usage": u if isinstance(u, dict) else None,
-                        "error": str(u) if isinstance(u, VeshaError) else None})
+                        "error": str(u) if isinstance(u, VeshaError) else None,
+                        # Where automatic switching would go next (and, when every account is
+                        # near its limit, from when).
+                        "next": is_next, "next_at": core._iso(nxt[1]) if is_next and nxt[1] else None})
         ui.out(json.dumps(out, indent=2))
         return 0
     rows = []
@@ -257,6 +262,8 @@ def cmd_list(ctx):
             tags.append(c("◆ here", "sky"))
         if a.get("paused"):
             tags.append(c("paused", "dim"))
+        if nxt and nxt[0] == n:
+            tags.append(c("↻ next" + (f" from {core.resets_in(core._iso(nxt[1]))[1]}" if nxt[1] else ""), "green"))
         live = running.get(os.path.realpath(core.profile_dir(st, n)), 0)
         if live:
             tags.append(c(f"{live} running", "green"))
@@ -405,12 +412,23 @@ def cmd_auto(ctx):
         conf["auto"] = on == "on"
         write_config(conf)
     state = core.config()["auto"]
+    st = core.load()
+    names = list(st["accounts"])
+    use = {n: u for n, u in core.usage(st, names, False).items() if isinstance(u, dict)} if names else {}
+    nxt = core.auto_next(st, use) if len(names) > 1 else None
     if ctx.json:
         ui.out(json.dumps({"auto": state, "switch_at": core.config()["switch_at"],
-                           "watcher": service_active()}))
+                           "watcher": service_active(), "next": nxt[0] if nxt else None,
+                           "next_at": core._iso(nxt[1]) if nxt and nxt[1] else None}))
         return 0
     ui.ok(f"automatic switching is {c('on', 'green', bold=True) if state else c('off', 'red', bold=True)}"
           + c(f"  (at {core.config()['switch_at']}% of a limit)" if state else "", "dim"))
+    if state and nxt:
+        ui.note(f"next: {c(nxt[0], 'green', bold=True)}"
+                + (c(f"  (every account is near its limit: {nxt[0]}'s resets first, {core.resets_in(core._iso(nxt[1]))[1]})", "dim")
+                   if nxt[1] else c("  (the most room left)", "dim")))
+    elif state and len(names) > 1:
+        ui.note("next: none (every other account is paused or near its limit)")
     if state and not service_active():
         ui.warn("the watcher isn't running: vesha service install")
     return 0

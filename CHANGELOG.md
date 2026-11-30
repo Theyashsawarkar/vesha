@@ -4,6 +4,7 @@ Newest first. Releases are tags (`vX.Y.Z`) with `VERSION` in `vesha/__init__.py`
 
 ## Unreleased
 
+- **Where automatic switching goes next**: `vesha list` marks that account `↻ next` and `vesha auto` names it ("next: work (the most room left)"); when every other account is near its limit, it's the one whose limit resets first, and from when. `list --json` gives each account `next` and `next_at`, `auto --json` gives `next` and `next_at` (ekatva shows it on the phone). The same pick the watcher makes (`core.auto_next`).
 - `vesha auto --json` (`{"auto", "switch_at", "watcher"}`) and `vesha map --json` (the folder rules): what ekatva's phone reads to show your accounts and switch them directly.
 - Website: pranali joins the family list in the footer; the site builder passes ruff.
 - `scripts/build-site.py` passes ruff again (CI failed since 2026-11-25 on an unused variable and f-string quoting that needs Python 3.12); the website it writes is byte-for-byte the same.

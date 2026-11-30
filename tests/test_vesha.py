@@ -35,6 +35,19 @@ class AutoSwitch(unittest.TestCase):
         u = use(work=(99, 40), personal=(30, 90), client=(50, 10))
         self.assertEqual(watch.decide(s, u, CONF, {}), ("switch", "client"))
 
+    def test_says_where_it_would_go_next(self):
+        # The same pick as the switch itself, before any limit is reached.
+        s = st(work=False, personal=False, client=False)
+        self.assertEqual(core.auto_next(s, use(work=(30, 40), personal=(30, 90), client=(50, 10))), ("client", None))
+        # Never a paused one; nowhere when every other is paused.
+        s = st(work=False, personal=True, client=False)
+        self.assertEqual(core.auto_next(s, use(work=(30, 40), personal=(0, 0), client=(60, 0))), ("client", None))
+        self.assertIsNone(core.auto_next(st(work=False, personal=True), use(work=(30, 40), personal=(0, 0))))
+        # Every other near its limit: the one whose limit resets first, and when.
+        nxt = core.auto_next(st(), use(work=(30, 40), personal=(99, 10)))
+        self.assertEqual(nxt[0], "personal")
+        self.assertGreater(nxt[1], time.time())
+
     def test_weekly_limit_counts(self):
         u = use(work=(10, 99), personal=(20, 20))
         self.assertEqual(watch.decide(st(), u, CONF, {}), ("switch", "personal"))

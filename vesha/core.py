@@ -793,6 +793,18 @@ def earliest_free(st, use, exclude, now=None):
     return best[3], best[0]
 
 
+def auto_next(st, use):
+    """Where automatic switching would go from the active account now:
+    (name, epoch) with epoch None when that account has room, else when its
+    limit resets (every account is near its limit: the one free first); None
+    when there's nowhere to go. The watcher picks the same way."""
+    active = st["default"]
+    alt = best_alternative(st, use, active)
+    if alt:
+        return alt, None
+    return earliest_free(st, use, active)
+
+
 def next_account(st):
     """The account after the active one, skipping paused ones (`vesha switch`
     with no name, the bar's scroll): None if every other one is paused."""
