@@ -465,12 +465,21 @@ class App:
             rx = self.put(1, rx, text, self.a(color, color == "peach"))
 
     # ---- left pane: accounts or folder rules
+    def next_up(self):
+        """Where automatic switching would go next (core.auto_next): (name, epoch|None) or None."""
+        if len(self.st["accounts"]) < 2:
+            return None
+        return core.auto_next(self.st, {n: u for n, u in self.use.items() if isinstance(u, dict)})
+
     def draw_list(self, y, x, h, w):
         if self.focus == "folders":
             return self.draw_folders(y, x, h, w)
         names = self.names()
         spin = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"[self.frame % 10] + " checking usage" if self.loading else ""
-        self.box(y, x, h, w, [("◉ ", "rose"), ("accounts", "rose"), (f" · active {self.st['default'] or '–'} · {len(names)}", "dim")],
+        nxt = self.next_up()
+        self.box(y, x, h, w, [("◉ ", "rose"), ("accounts", "rose"), (f" · active {self.st['default'] or '–'}", "dim")]
+                 + ([(" · ", "dim"), ("→ ", "green"), (f"next {nxt[0]}", "green")] if nxt else [])
+                 + [(f" · {len(names)}", "dim")],
                  [(spin, "dim")] if spin else ())
         if not names:
             self.put(y + 2, x + 3, "No accounts yet.", self.a("text", True))
@@ -501,8 +510,9 @@ class App:
                 self.put(ry, x + 1, "▌", self.a("rose", True))
             hit = self.filter and self.filter.lower() in f"{n} {acc.get('email', '')}".lower()
             self.put(ry, cx["i"], str(i + 1) if i < 9 else " ", self.a("yellow" if not sel else "yellow", True, sel))
+            # ● active · → where automatic switching goes next · ‖ paused
             mark, mcol = ("!", "red") if self.problems.get(n) else ("●", "peach") if n == self.st["default"] else \
-                ("‖", "dim") if acc.get("paused") else (" ", "dim")
+                ("→", "green") if nxt and nxt[0] == n else ("‖", "dim") if acc.get("paused") else (" ", "dim")
             self.put(ry, cx["name"] - 3, mark, self.a(mcol, True, sel))
             self.put(ry, cx["name"], n[: name_w - 1], self.a("yellow" if hit else "text", sel or n == self.st["default"], sel))
             email = acc.get("email") or "–"
@@ -556,7 +566,10 @@ class App:
         cy = y + 1
         cx = self.put(cy, lx, n, self.a("text", True)) + 2
         live = self.running.get(os.path.realpath(core.profile_dir(self.st, n)), 0)
-        for show, label, kind in ((n == self.st["default"], "ACTIVE", "peach"), (acc.get("paused"), "PAUSED", "dim"),
+        nxt = self.next_up()
+        is_next = bool(nxt) and nxt[0] == n
+        for show, label, kind in ((n == self.st["default"], "ACTIVE", "peach"), (is_next, "→ NEXT", "green"),
+                                  (acc.get("paused"), "PAUSED", "dim"),
                                   (self.problems.get(n), "LOGIN CHANGED", "red"), (live, f"{live} RUNNING", "green")):
             if show:
                 cx = self.chip(cy, cx, label, kind) + 1
@@ -565,6 +578,12 @@ class App:
         cy += 1
         for p in self.problems.get(n, [])[:2]:
             self.put(cy, lx, ("! " + p)[:iw], self.a("red", True))
+            cy += 1
+        if is_next:
+            when = core.resets_in(core._iso(nxt[1]))[1] if nxt[1] else ""
+            said = ("auto-switch goes here next" + (f", from {when} (when its limit resets)" if when else
+                    ": the most room left" if core.config()["auto"] else " (auto-switch is off)"))
+            self.put(cy, lx, ("→ " + said)[:iw], self.a("green"))
             cy += 1
         if cy < y + h - 2:
             cy += 1

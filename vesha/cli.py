@@ -263,7 +263,7 @@ def cmd_list(ctx):
         if a.get("paused"):
             tags.append(c("paused", "dim"))
         if nxt and nxt[0] == n:
-            tags.append(c("↻ next" + (f" from {core.resets_in(core._iso(nxt[1]))[1]}" if nxt[1] else ""), "green"))
+            tags.append(c("→ next" + (f" from {core.resets_in(core._iso(nxt[1]))[1]}" if nxt[1] else ""), "green", bold=True))
         live = running.get(os.path.realpath(core.profile_dir(st, n)), 0)
         if live:
             tags.append(c(f"{live} running", "green"))
@@ -319,9 +319,11 @@ def cmd_usage(ctx):
     nw = max(len(n) for n in names)
     warn_at = core.config()["warn_at"]
     near = set()
+    nxt = core.auto_next(st, {n: u for n, u in use.items() if isinstance(u, dict)}) if len(names) > 1 else None
     for n in names:
         u = use.get(n)
-        mark = c(" ●", "peach") if n == st["default"] else "  "
+        # ● active · → where automatic switching goes next
+        mark = c(" ●", "peach") if n == st["default"] else c(" →", "green", bold=True) if nxt and nxt[0] == n else "  "
         if isinstance(u, VeshaError):
             ui.out(f"{c(ui.pad(n, nw), 'text', bold=True)}{mark}  {c(str(u), 'yellow')}")
             continue
@@ -340,6 +342,9 @@ def cmd_usage(ctx):
     ok_n = sum(1 for n, u in use.items() if isinstance(u, dict) and n not in near)
     failed = sum(1 for u in use.values() if not isinstance(u, dict))
     ui.summary([("Room left", ok_n, "green"), ("Near a limit", len(near), "red"), ("Couldn't check", failed, "yellow")])
+    if nxt:
+        ui.out(f"{c('●', 'peach')} {c('active', 'dim')}   {c('→', 'green', bold=True)} "
+               + c(f"auto-switch goes to {nxt[0]} next" + (f", from {core.resets_in(core._iso(nxt[1]))[1]}" if nxt[1] else ""), "dim"))
     return 0
 
 
@@ -857,12 +862,15 @@ def cmd_waybar(ctx):
                 cls = "unknown" if top is None else "full" if top >= conf["switch_at"] else "warn" if top >= conf["warn_at"] else "ok"
                 lines = [f"Claude: {name}  ({st['accounts'][name].get('email', '')})"]
                 use_all = core.usage(st, ttl=900)   # the watcher and the status line keep these fresh
+                nxt = core.auto_next(st, {n: x for n, x in use_all.items() if isinstance(x, dict)})
                 for n in st["accounts"]:
                     un = use_all.get(n)
                     if isinstance(un, dict) and "five_hour" in un:
                         _, c5 = core.resets_in(un["five_hour"].get("resets_at"))
-                        lines.append(f"{'●' if n == name else '○'} {n}: 5h {un['five_hour']['pct']}% (resets {c5})"
-                                     + (f" · week {un['seven_day']['pct']}%" if "seven_day" in un else ""))
+                        mark = "●" if n == name else "→" if nxt and nxt[0] == n else "○"
+                        lines.append(f"{mark} {n}: 5h {un['five_hour']['pct']}% (resets {c5})"
+                                     + (f" · week {un['seven_day']['pct']}%" if "seven_day" in un else "")
+                                     + ("  ← next" if mark == "→" else ""))
                 lines += ["", "Click: the switcher · Scroll: the next account (paused ones skipped)"]
                 w = eff.get("seven_day")
                 text = f"{name} week {w}%" if w is not None and w >= conf["warn_at"] and w > (p or 0) \
