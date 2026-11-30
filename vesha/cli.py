@@ -99,7 +99,7 @@ COMMANDS = {
 }
 GROUPS = ["Switch", "Limits", "Accounts", "Folders", "Setup", "Help"]
 ALIASES = {a: n for n, d in COMMANDS.items() for a in d["aliases"]}
-GLOBAL = [("-y, --yes", "don't ask"), ("--json", "machine-readable output (list, usage, which)"),
+GLOBAL = [("-y, --yes", "don't ask"), ("--json", "machine-readable output (list, usage, which, auto, map)"),
           ("--no-color", "plain output (also NO_COLOR=1)"), ("-h, --help", "help for vesha or a command"),
           ("-V, --version", "the version")]
 
@@ -405,6 +405,10 @@ def cmd_auto(ctx):
         conf["auto"] = on == "on"
         write_config(conf)
     state = core.config()["auto"]
+    if ctx.json:
+        ui.out(json.dumps({"auto": state, "switch_at": core.config()["switch_at"],
+                           "watcher": service_active()}))
+        return 0
     ui.ok(f"automatic switching is {c('on', 'green', bold=True) if state else c('off', 'red', bold=True)}"
           + c(f"  (at {core.config()['switch_at']}% of a limit)" if state else "", "dim"))
     if state and not service_active():
@@ -554,6 +558,9 @@ def cmd_import(ctx):
 def cmd_map(ctx):
     if not ctx.args:
         st = core.load()
+        if ctx.json:
+            ui.out(json.dumps([{"folder": f, "account": n} for f, n in sorted(st["folders"].items())]))
+            return 0
         if not st["folders"]:
             ui.note("no folder rules: every folder uses the active account")
             return 0

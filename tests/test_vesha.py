@@ -361,6 +361,16 @@ class WaybarOnce(unittest.TestCase):
                                os.path.join(home, "c", "vesha", "usage.json"),
                                os.path.join(home, "f", "vesha", "config.toml")])
 
+    def test_auto_and_map_as_json(self):
+        """What ekatva's phone reads: the auto switch and the folder rules, as JSON."""
+        import json
+        _, out = self.run_vesha("auto", "--json")
+        line = json.loads(out[0])
+        self.assertEqual((line["auto"], line["switch_at"]), (True, 95))
+        self.assertIn("watcher", line)
+        _, out = self.run_vesha("map", "--json")
+        self.assertEqual(json.loads(out[0]), [])
+
     def test_once_from_the_cache(self):
         import json
         _, out = self.run_vesha("waybar", "--once", code="; print('urllib.request' in sys.modules)")
