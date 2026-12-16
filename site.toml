@@ -9,3 +9,22 @@ logo = "assets/logo.svg"
 shloka = "वासांसि जीर्णानि यथा विहाय नवानि गृह्णाति नरोऽपराणि ।\nतथा शरीराणि विहाय जीर्णान्यन्यानि संयाति नवानि देही ॥"
 shloka_meaning = "As one puts off worn clothes and takes others that are new, so the one within moves on to new bodies."
 shloka_source = "Bhagavad Gītā 2.22"
+
+# the home page (scripts/build-site.py): the pitch and three ideas
+lead = "Every Claude Code account, one key away."
+more = "With more than one Claude subscription, vesha keeps every account signed in at once, each in its own profile, switches from anywhere (running sessions included) and switches by itself when one reaches its limit."
+
+[[ideas]]
+title = "All signed in"
+text = "Every account ready, at the same time."
+icon = "layers"
+
+[[ideas]]
+title = "Switch at the limit"
+text = "When one runs out, the next takes over by itself."
+icon = "live"
+
+[[ideas]]
+title = "Limits at a glance"
+text = "How much each account has left."
+icon = "eye"
