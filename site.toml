@@ -28,3 +28,38 @@ icon = "live"
 title = "Limits at a glance"
 text = "How much each account has left."
 icon = "eye"
+
+# the tour on the home page (made by ~/dotfiles/tour: make.sh vesha /home/yash/.cache/vayu-tours/wt-pub/vesha); times in seconds
+[tour]
+len = 34
+label = "A 34 second tour of vesha: every account, both limits, switch with enter, folders pick their account, every key, one press away"
+
+[[tour.chapters]]
+t = 0
+name = "vesha"
+keys = []
+
+[[tour.chapters]]
+t = 5.1
+name = "Every account, both limits"
+keys = ["j", "k"]
+
+[[tour.chapters]]
+t = 12.4
+name = "Switch with Enter"
+keys = ["↵"]
+
+[[tour.chapters]]
+t = 15.5
+name = "Folders pick their account"
+keys = ["L"]
+
+[[tour.chapters]]
+t = 19.8
+name = "Every key, one press away"
+keys = ["Space", "?"]
+
+[[tour.chapters]]
+t = 29.3
+name = "Install"
+keys = []
