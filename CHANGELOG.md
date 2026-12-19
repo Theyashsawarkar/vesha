@@ -2,7 +2,7 @@
 
 Newest first. Releases are tags (`vX.Y.Z`) with `VERSION` in `vesha/__init__.py`.
 
-## Unreleased
+## v0.7.1 -- 2026-12-20
 
 - **Where automatic switching goes next**: marked with a green `→` everywhere: in the switcher (the account's mark, a `→ NEXT` chip and a line in its overview, and the title: `active work · → next client`), `vesha list` (`→ next`), `vesha usage` (with a key under it), the bar's tooltip; `vesha auto` names it ("next: work (the most room left)"); when every other account is near its limit, it's the one whose limit resets first, and from when. `list --json` gives each account `next` and `next_at`, `auto --json` gives `next` and `next_at` (ekatva shows it on the phone). The same pick the watcher makes (`core.auto_next`).
 - `vesha auto --json` (`{"auto", "switch_at", "watcher"}`) and `vesha map --json` (the folder rules): what ekatva's phone reads to show your accounts and switch them directly.
