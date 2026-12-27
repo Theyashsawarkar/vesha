@@ -21,7 +21,8 @@ after: a switch in between and another account's only login was overwritten or d
   next vesha finishes it from there and deletes the note.
 - The files are the truth, the note only helps: Claude renews logins meanwhile. A login is taken from the note only when
   no file holds it any more. It's recognised by the day it ends (give or take seconds), which a renewal leaves
-  alone, not only by its token. A login without such a date is known by its token alone.
+  alone, not only by its token. Its token alone counts when it has no such date, or when
+  both logins of a switch end within the same seconds (two accounts signed in one right after the other).
 - When something else has switched since (an older vesha, a `/login`), the note is not carried out; vesha only sees that
   neither login is gone.
 - vesha renews a token without the lock (the answer can take 15 s) and writes it, under the lock, to where the login is by

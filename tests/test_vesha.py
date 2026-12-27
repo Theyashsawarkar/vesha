@@ -27,6 +27,11 @@ def use(**pcts):
             for n, (h, w) in pcts.items()}
 
 
+# these accounts exist by name only: all of them are signed in
+signed_in = mock.patch.object(core, "read_credentials", lambda d: {"claudeAiOauth": {"refreshToken": d}})
+
+
+@signed_in
 class AutoSwitch(unittest.TestCase):
     def setUp(self):
         self.p = mock.patch.object(core, "config", lambda: CONF)
@@ -119,6 +124,7 @@ def resets(u, name, window, iso):
     return u
 
 
+@signed_in
 class EveryAccountFull(unittest.TestCase):
     """Every account at its limit: be on the one whose limit resets first."""
     def setUp(self):
@@ -223,6 +229,7 @@ class EveryAccountFull(unittest.TestCase):
         self.assertEqual(watch.until_free(s, u, CONF, now), 605)
 
 
+@signed_in
 class NextAccount(unittest.TestCase):
     def test_skips_paused_and_wraps(self):
         s = st("yash", ritesh=False, yash=False, rahul=True)
@@ -865,6 +872,28 @@ class NothingLost(unittest.TestCase):
         c = core.read_credentials(d)
         c["claudeAiOauth"].update(refreshToken="", accessToken="", refreshTokenExpiresAt=0)
         core.write_private(os.path.join(d, ".credentials.json"), c)
+
+    def test_two_accounts_signed_in_at_the_same_time(self):
+        for apart in (0, 400, 4000, 9000):
+            with self.subTest(apart=apart):
+                self.tearDown()
+                self.setUp()
+                for d, end in ((self.main, 4102444800000), (os.path.join(self.prof, "b"), 4102444800000 + apart)):
+                    c = core.read_credentials(d)
+                    c["claudeAiOauth"]["refreshTokenExpiresAt"] = end
+                    core.write_private(os.path.join(d, ".credentials.json"), c)
+                self.cut_everywhere(lambda: core.activate(core.load(), "b"),
+                                    lambda: self.assertEqual(self.where(), {"a": "rt-a", "b": "rt-b"}))
+                self.assertEqual(self.where(), {"a": "rt-a", "b": "rt-b"})
+
+    def test_automatic_switching_passes_over_a_login_that_has_ended(self):
+        self.login(os.path.join(self.prof, "c"), "c")
+        st = core.load()
+        st["accounts"]["c"] = {"main": False, "email": "c@example.com", "org": "C"}
+        self.end(os.path.join(self.prof, "b"))
+        room = {n: {"five_hour": {"pct": p, "resets_at": None}} for n, p in (("a", 99), ("b", 1), ("c", 50))}
+        self.assertEqual(core.auto_next(st, room), ("c", None))
+        self.assertEqual(core.next_account(st), "c")
 
     def test_the_active_login_has_ended(self):
         for act, left in ((lambda: core.activate(core.load(), "b"), {"a": None, "b": "rt-b"}),

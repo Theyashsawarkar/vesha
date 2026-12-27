@@ -432,8 +432,19 @@ def _same_login(a, b):
     give or take a few seconds)."""
     if not _token(a) or not _token(b):
         return False
-    ends = [((x.get("claudeAiOauth") or {}).get("refreshTokenExpiresAt") or 0) for x in (a, b)]
-    return _token(a) == _token(b) or all(ends) and abs(ends[0] - ends[1]) < 5000
+    return _token(a) == _token(b) or bool(_ends(a) and _ends(b)) and abs(_ends(a) - _ends(b)) < 5000
+
+
+def _ends(cred):
+    return ((cred or {}).get("claudeAiOauth") or {}).get("refreshTokenExpiresAt") or 0
+
+
+def _telling_apart(a, b):
+    """_same_login for a switch between a and b. Two accounts signed in within
+    the same seconds end within the same seconds: there only the token tells."""
+    if _token(a) and _token(b) and _ends(a) and _ends(b) and abs(_ends(a) - _ends(b)) < 12000:
+        return lambda x, y: bool(_token(x)) and _token(x) == _token(y)
+    return _same_login
 
 
 def _swap_note():
@@ -467,21 +478,22 @@ def _finish_swap(st=None):
     if name in accs and active != name:   # (else it was done, up to forgetting it)
         src, dst = os.path.join(PROFILES, name), os.path.join(PROFILES, main) if main else None
         here = read_credentials(MAIN_DIR)
+        same = _telling_apart(p["new"], p["old"])
         files = [c for c in (here, read_credentials(src), read_credentials(dst) if dst else None) if c]
 
         def latest(login):
             """The login as it is now: the last renewed of the files that hold it, else the note's."""
-            return max((c for c in files if _same_login(c, login)), default=login,
+            return max((c for c in files if same(c, login)), default=login,
                        key=lambda c: (c.get("claudeAiOauth") or {}).get("expiresAt") or 0)
         new, old = latest(p["new"]), latest(p["old"]) if p["old"] else None
-        if active != main or (_token(here) and not _same_login(here, new) and not _same_login(here, old)):
+        if active != main or (_token(here) and not same(here, new) and not same(here, old)):
             # Something else switched since (an older vesha, a /login): only see that neither login is gone. Each goes to
             # its own profile, the incoming one first: it may sit in the folder that became the other's.
             for n, login, who in ((name, new, p["new_id"]), (main, old, p["old_id"])):
                 d = os.path.join(PROFILES, n or "")
                 there = read_credentials(d) if n else None
-                if n in accs and _token(login) and not _same_login(here, login) and not _same_login(there, login) \
-                        and (not _token(there) or _same_login(there, new)):   # (a newer sign-in there stays)
+                if n in accs and _token(login) and not same(here, login) and not same(there, login) \
+                        and (not _token(there) or same(there, new)):   # (a newer sign-in there stays)
                     os.makedirs(d, mode=0o700, exist_ok=True)
                     write_private(os.path.join(d, ".credentials.json"), login)
                     _set_identity(os.path.join(d, ".claude.json"), who)
@@ -498,7 +510,7 @@ def _finish_swap(st=None):
                 elif os.path.exists(os.path.join(dst, ".credentials.json")):
                     os.remove(os.path.join(dst, ".credentials.json"))
                 _set_identity(os.path.join(dst, ".claude.json"), p["old_id"])
-            if not _same_login(here, new):   # replaced in one step, so a running claude never reads half a login
+            if not same(here, new):   # replaced in one step, so a running claude never reads half a login
                 os.makedirs(MAIN_DIR, exist_ok=True)
                 write_private(os.path.join(MAIN_DIR, ".credentials.json"), new)
             _set_identity(MAIN_JSON, p["new_id"])
@@ -568,7 +580,8 @@ def activate(st, name, force=False):
     # written it over the new login: put things right if so
     time.sleep(0.8)
     now = read_credentials(MAIN_DIR)
-    if _token(now) and not _same_login(now, new_cred):   # ~/.claude now holds the old account, renewed: that's the copy to keep
+    if _token(now) and not _telling_apart(new_cred, old_cred)(now, new_cred):
+        # ~/.claude now holds the old account, renewed: that's the copy to keep
         write_private(os.path.join(dst, ".credentials.json"), now)
         write_private(main_cred, new_cred)
     return main
@@ -679,8 +692,7 @@ def remove_successor(st, name):
     i = names.index(name) if name in names else -1
     for k in range(1, len(names) + 1):
         n = names[(i + k) % len(names)]
-        if n != name and not st["accounts"][n].get("paused") and not st["accounts"][n].get("main") \
-                and _token(read_credentials(os.path.join(PROFILES, n))):
+        if n != name and not st["accounts"][n].get("main") and can_take_over(st, n):
             return n
     return None
 
@@ -1087,6 +1099,11 @@ def resets_in(iso):
     return rel, f"{label} {when.strftime('%-I:%M %p')}"
 
 
+def can_take_over(st, name):
+    """Not paused, and signed in: a login that has ended can't be switched to."""
+    return not st["accounts"][name].get("paused") and bool(_token(read_credentials(profile_dir(st, name))))
+
+
 def best_alternative(st, use, exclude):
     """The unpaused account with the most room left (judged by the fuller of
     its 5-hour and weekly windows), other than exclude; None if every one is
@@ -1094,9 +1111,9 @@ def best_alternative(st, use, exclude):
     an account with fresh ones wins a tie."""
     limit = config()["switch_at"]
     cands = []
-    for n, a in st["accounts"].items():
+    for n in st["accounts"]:
         u = use.get(n)
-        if n == exclude or a.get("paused") or not isinstance(u, dict):
+        if n == exclude or not isinstance(u, dict) or not can_take_over(st, n):
             continue
         e = effective(u)
         if "five_hour" not in e and "seven_day" not in e:
@@ -1131,9 +1148,9 @@ def earliest_free(st, use, exclude, now=None):
     numbers, then the emptier 5-hour window."""
     limit = config()["switch_at"]
     cands = []
-    for n, a in st["accounts"].items():
+    for n in st["accounts"]:
         u = use.get(n)
-        if n == exclude or a.get("paused") or not isinstance(u, dict):
+        if n == exclude or not isinstance(u, dict) or not can_take_over(st, n):
             continue
         t = free_at(u, limit, now)
         if t is not None:
@@ -1163,7 +1180,7 @@ def next_account(st):
     i = names.index(st["default"]) if st["default"] in names else -1
     for k in range(1, len(names) + 1):
         n = names[(i + k) % len(names)]
-        if n != st["default"] and not st["accounts"][n].get("paused"):
+        if n != st["default"] and can_take_over(st, n):
             return n
     return None
 
