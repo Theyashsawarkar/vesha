@@ -1,7 +1,10 @@
 """vesha's decisions, without the network or real accounts."""
 import os
+import shutil
+import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from unittest import mock
@@ -645,7 +648,7 @@ class Relogin(unittest.TestCase):
 
     def test_a_signed_out_account_gets_a_profile(self):
         core.install_login(self.st, "c", self.staged("c@example.com", "C"))
-        self.assertEqual(core.login_state(self.st, "c")[0], "expiring")   # the staged login's end date is in the past
+        self.assertEqual(core.login_state(self.st, "c")[0], "signed_out")   # the staged login's end date is in the past
         self.assertEqual(self.read(os.path.join(self.prof, "c", ".credentials.json"))["claudeAiOauth"]["refreshToken"], "rt-new")
 
     def test_the_watcher_says_it_once_per_step(self):
@@ -670,6 +673,180 @@ class ResetLabels(unittest.TestCase):
         self.assertEqual(core.resets_in(self.iso(3))[1], f"{wd} 9:40 AM")
         self.assertRegex(core.resets_in(self.iso(10))[1], r"^[A-Z][a-z]{2} \d{1,2} 9:40 AM$")
 
+
+class Cut(BaseException):
+    """The power going out: nothing in vesha catches it."""
+
+
+class NothingLost(unittest.TestCase):
+    """Two accounts, two logins: whatever happens in between, or wherever it is cut off, both are still there."""
+
+    def setUp(self):
+        self.root = tempfile.mkdtemp()
+        self.main, self.state = os.path.join(self.root, ".claude"), os.path.join(self.root, "state")
+        self.prof = os.path.join(self.state, "profiles")
+        self.main_json = os.path.join(self.root, ".claude.json")
+        os.makedirs(self.main)
+        self.login(self.main, "a", {"mcpOAuth": {"server": "kept"}})
+        self.login(os.path.join(self.prof, "b"), "b")
+        self.patches = [mock.patch.multiple(core, MAIN_DIR=self.main, MAIN_JSON=self.main_json, PROFILES=self.prof, DATA=self.state,
+                                            STATE=os.path.join(self.state, "accounts.json"), LEGACY=os.path.join(self.root, "none"),
+                                            CACHE=os.path.join(self.root, "cache"), running_profiles=lambda: {},
+                                            config=lambda: dict(core.DEFAULTS)),
+                        mock.patch.object(core.time, "sleep", lambda s: None)]
+        for p in self.patches:
+            p.start()
+        core.save({"default": "a", "folders": {}, "accounts": {
+            "a": {"main": True, "email": "a@example.com", "org": "A"}, "b": {"main": False, "email": "b@example.com", "org": "B"}}})
+
+    def tearDown(self):
+        for p in reversed(self.patches):
+            p.stop()
+
+    def login(self, d, who, more=None, rt=None):
+        os.makedirs(d, exist_ok=True)
+        core.write_private(os.path.join(d, ".credentials.json"), {"claudeAiOauth": {"refreshToken": rt or f"rt-{who}"}, **(more or {})})
+        core.write_private(self.main_json if d == self.main else os.path.join(d, ".claude.json"),
+                           {"oauthAccount": {"emailAddress": f"{who}@example.com", "organizationName": who.upper()}})
+
+    def staged(self, who):
+        d = core.staging_dir(who)
+        self.login(d, who, rt=f"new-{who}")
+        return d
+
+    def where(self):
+        """{account: its refresh token}, read the way a claude would."""
+        st = core.load()
+        return {n: core._refresh_token(os.path.join(core.profile_dir(st, n), ".credentials.json")) for n in st["accounts"]}
+
+    def sane(self):
+        st = core.load()
+        self.assertLessEqual(sum(bool(a.get("main")) for a in st["accounts"].values()), 1)
+        for n in st["accounts"]:   # each login is under its own name
+            who = core.identity(core.profile_dir(st, n))
+            self.assertIn(who["email"], ("", f"{n}@example.com"))
+        self.assertFalse(os.path.exists(core._swap_file()))
+
+    def cut_everywhere(self, act, check):
+        """Runs `act` again and again, cut off before its 1st, 2nd, … change on disk, each time from the same start."""
+        keep = tempfile.mkdtemp()
+        shutil.copytree(self.root, os.path.join(keep, "r"))
+        real = {"replace": os.replace, "remove": os.remove, "rmtree": shutil.rmtree, "open": os.open}
+        for nth in range(200):
+            real["rmtree"](self.root)
+            shutil.copytree(os.path.join(keep, "r"), self.root)
+            left = [nth]
+
+            def cut(fn, left=left):
+                def step(*a, **kw):
+                    if str(a[0]).startswith(self.root) and not str(a[0]).endswith(".lock"):
+                        if left[0] == 0:
+                            raise Cut()
+                        left[0] -= 1
+                    return fn(*a, **kw)
+                return step
+            with mock.patch.object(os, "replace", cut(real["replace"])), mock.patch.object(os, "remove", cut(real["remove"])), \
+                    mock.patch.object(os, "open", cut(real["open"])), mock.patch.object(shutil, "rmtree", cut(real["rmtree"])):
+                try:
+                    act()
+                except Cut:
+                    pass
+                else:
+                    self.assertGreater(nth, 3)
+                    return
+            with self.subTest(cut_before_change=nth):
+                self.sane()
+                check()
+        self.fail("never came to an end")
+
+    def test_a_switch_cut_off_anywhere(self):
+        self.cut_everywhere(lambda: core.activate(core.load(), "b"),
+                            lambda: self.assertEqual(self.where(), {"a": "rt-a", "b": "rt-b"}))
+
+    def test_a_renewal_cut_off_anywhere(self):
+        self.cut_everywhere(lambda: core.install_login(core.load(), "a", self.staged("a")),
+                            lambda: (self.assertEqual(self.where()["b"], "rt-b"), self.assertIn(self.where()["a"], ("rt-a", "new-a"))))
+
+    def test_a_removal_cut_off_anywhere_and_tried_again(self):
+        def again():
+            self.assertEqual(self.where()["b"], "rt-b")
+            if "a" in core.load()["accounts"]:
+                core.remove(core.load(), "a")
+            self.assertEqual(self.where(), {"b": "rt-b"})
+            self.sane()
+        self.cut_everywhere(lambda: core.remove(core.load(), "a"), again)
+
+    def test_a_switch_while_the_browser_is_open(self):
+        for who, main in (("a", "b"), ("b", "b")):
+            old, staged = core.load(), self.staged(who)
+            core.activate(core.load(), main)
+            core.install_login(old, who, staged)
+            self.sane()
+            self.assertEqual(self.where(), {"a": "new-a", "b": "rt-b" if who == "a" else "new-b"})
+
+    def test_a_switch_while_remove_asks(self):
+        for name, was in (("a", True), ("b", False)):
+            old = core.load()
+            core.activate(core.load(), "b" if name == "a" else "b")
+            if name == "b":
+                old["accounts"]["b"]["main"] = False
+            with self.assertRaises(core.VeshaError):
+                core.remove(old, name, was_main=was)
+            self.assertEqual(self.where(), {"a": "rt-a", "b": "rt-b"})
+
+    def test_a_signed_out_active_account_can_be_removed(self):
+        os.remove(os.path.join(self.main, ".credentials.json"))
+        core.remove(core.load(), "a")
+        self.assertEqual(self.where(), {"b": "rt-b"})
+        self.assertTrue(core.load()["accounts"]["b"]["main"])
+
+    def test_renewing_keeps_the_other_logins_in_the_file(self):
+        core.install_login(core.load(), "a", self.staged("a"))
+        self.assertEqual(core.read_credentials(self.main)["mcpOAuth"], {"server": "kept"})
+        self.assertEqual(self.where()["a"], "new-a")
+
+    def test_a_login_vesha_does_not_know_is_never_deleted_or_overwritten(self):
+        self.login(self.main, "stranger")
+        for act in (lambda: core.remove(core.load(), "a"), lambda: core.install_login(core.load(), "a", self.staged("a"))):
+            with self.assertRaisesRegex(core.VeshaError, "stranger@example.com"):
+                act()
+        self.assertEqual(core._refresh_token(os.path.join(self.main, ".credentials.json")), "rt-stranger")
+
+    def test_an_account_without_a_recorded_organisation_can_be_renewed(self):
+        st = core.load()
+        st["accounts"]["b"]["org"] = ""
+        core.save(st)
+        core.install_login(core.load(), "b", self.staged("b"))
+        self.assertEqual((self.where()["b"], core.load()["accounts"]["b"]["org"]), ("new-b", "B"))
+
+    def test_a_login_without_an_account_is_not_taken_for_one(self):
+        d = self.staged("b")
+        os.remove(os.path.join(d, ".claude.json"))
+        with self.assertRaises(core.VeshaError):
+            core.install_login(core.load(), "b", d)
+        self.assertEqual(self.where()["b"], "rt-b")
+
+    def test_what_a_killed_sign_in_left_goes_with_the_next(self):
+        gone = os.path.join(self.state, "signin", "a-999999999-1")
+        self.login(gone, "a")
+        d = core.staging_dir("b")
+        self.assertFalse(os.path.exists(gone))
+        self.assertTrue(os.path.isdir(d))
+
+    def test_one_vesha_at_a_time(self):
+        code = ("import fcntl,sys,time; f=open(sys.argv[1],'a'); fcntl.flock(f,fcntl.LOCK_EX); print('locked',flush=True); "
+                "sys.stdin.read()")
+        p = subprocess.Popen([sys.executable, "-c", code, os.path.join(self.state, "accounts.lock")],
+                             stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        p.stdout.readline()
+        t = threading.Thread(target=lambda: core.activate(core.load(), "b"))
+        t.start()
+        t.join(0.3)
+        self.assertTrue(t.is_alive())
+        self.assertEqual(self.where()["a"], "rt-a")
+        p.communicate()
+        t.join(5)
+        self.assertTrue(core.load()["accounts"]["b"]["main"])
 
 if __name__ == "__main__":
     unittest.main()

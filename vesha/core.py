@@ -11,7 +11,9 @@ Your shared setup (CLAUDE.md, settings, skills, plugins, agents, commands,
 and, by default, conversation history) is linked from ~/.claude into every
 other profile, so each account behaves the same.
 """
+import contextlib
 import fcntl
+import functools
 import json
 import os
 import re
@@ -85,8 +87,52 @@ def migrate():
         pass
 
 
+_changing = False
+
+
+@contextlib.contextmanager
+def changing(st=None):
+    """Around everything that moves a login or changes the accounts: one at a
+    time, over every vesha on the machine, and on the accounts as they are
+    *now*: `st` is read again first, because it may date from before a
+    question, a browser sign-in or an hour in the switcher, and the watcher
+    switches meanwhile. A switch that was cut off is finished first."""
+    global _changing
+    if _changing:
+        yield
+        return
+    os.makedirs(DATA, exist_ok=True)
+    with open(os.path.join(DATA, "accounts.lock"), "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        _changing = True
+        try:
+            _finish_swap()
+            if st is not None and os.path.exists(STATE):
+                fresh = load()
+                st.clear()
+                st.update(fresh)
+            yield
+        finally:
+            _changing = False
+
+
+def one_at_a_time(fn):
+    @functools.wraps(fn)
+    def locked(st, *args, **kw):
+        with changing(st):
+            return fn(st, *args, **kw)
+    return locked
+
+
+def _swap_file():
+    return os.path.join(DATA, "swap.json")
+
+
 def load():
     migrate()
+    if not _changing and os.path.exists(_swap_file()):   # a switch under way, or one that was cut off
+        with changing():
+            pass
     try:
         with open(STATE) as f:
             st = json.load(f)
@@ -98,11 +144,14 @@ def load():
     return st
 
 
-def write_private(path, data, **dump):
+def write_private(path, data, sync=False, **dump):
     """Writes JSON readable only by you (0600 from creation), atomically."""
     tmp = path + ".vesha-tmp"
     with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
         json.dump(data, f, **dump)
+        if sync:
+            f.flush()
+            os.fsync(f.fileno())
     os.chmod(tmp, 0o600)
     os.replace(tmp, path)
 
@@ -171,13 +220,16 @@ def login_state(st, name):
     """("signed_out" | "expiring" | "ok", seconds left or None) for an
     account's login. A login ends a fixed time after its sign-in (renewing
     the access token doesn't move that), so only signing in again extends it."""
-    who = identity(profile_dir(st, name))
-    if not who["signed_in"]:
+    # (only the small file: .claude.json grows to hundreds of KB, and every list asks this for every account)
+    cred = (read_credentials(profile_dir(st, name)) or {}).get("claudeAiOauth") or {}
+    if not (cred.get("refreshToken") or cred.get("accessToken")):
         return "signed_out", None
-    exp = who["login_expires"]
+    exp = (cred.get("refreshTokenExpiresAt") or 0) / 1000
     if not exp:
         return "ok", None
     left = exp - time.time()
+    if left <= 0:
+        return "signed_out", None
     return ("expiring" if left < EXPIRING_DAYS * 86400 else "ok"), left
 
 
@@ -209,12 +261,46 @@ def staging_dir(name):
     """An empty, private folder for signing `name` in again. The new login
     lands here first and moves into the account's profile only once it's
     checked (install_login), so a cancelled sign-in or the wrong account
-    picked in the browser leaves the old login as it was."""
+    picked in the browser leaves the old login as it was. What a killed
+    sign-in left behind goes first: it may hold a login."""
+    clean_staging()
     d = os.path.join(DATA, "signin", f"{name}-{os.getpid()}-{int(time.time() * 1000)}")
     os.makedirs(d, mode=0o700)
     return d
 
 
+def clean_staging():
+    base = os.path.join(DATA, "signin")
+    for x in os.listdir(base) if os.path.isdir(base) else ():
+        try:
+            pid, born = (int(v) for v in x.rsplit("-", 2)[1:])
+        except ValueError:
+            pid, born = 0, 0
+        if not pid or not os.path.exists(f"/proc/{pid}") or time.time() - born / 1000 > 3600:
+            shutil.rmtree(os.path.join(base, x), ignore_errors=True)
+
+
+def _is(a, who):
+    """Is `who` (identity) the account recorded as `a`? What isn't known on either side doesn't count against it."""
+    return not (a.get("email") and who["email"]) or (
+        a["email"].lower() == who["email"].lower() and (not a.get("org") or not who["org"] or a["org"] == who["org"]))
+
+
+def check_owner(st, name):
+    """Raises when the login where `name`'s should be is another account's and
+    the only one there is: it's never overwritten or deleted unseen."""
+    d = profile_dir(st, name)
+    who = identity(d)
+    if not who["signed_in"] or _is(st["accounts"][name], who):
+        return
+    for other, a in st["accounts"].items():
+        if other != name and a.get("email") and _is(a, who) and identity(profile_dir(st, other))["signed_in"]:
+            return   # a copy: that account has its own
+    raise VeshaError(f"{d.replace(HOME, '~')} holds {who['email']}'s login ({who['org'] or 'no org'}), not {name}'s: "
+                     "run vesha repair first")
+
+
+@one_at_a_time
 def install_login(st, name, staged):
     """Moves the login signed in to `staged` into `name`'s profile (or
     ~/.claude for the active account), replacing the old one in one step:
@@ -228,25 +314,28 @@ def install_login(st, name, staged):
         who = identity(staged)
         if not who["signed_in"]:
             raise VeshaError("the sign-in didn't finish: the old login is kept")
-        if a.get("email") and (who["email"], who["org"]) != (a.get("email"), a.get("org")):
+        d = profile_dir(st, name)   # where its login is now: a switch may have come while the browser was open
+        check_owner(st, name)
+        was, now = (read_profile_json(x).get("oauthAccount") or {} for x in (d, staged))
+        renamed = was.get("organizationUuid") and was.get("organizationUuid") == now.get("organizationUuid") \
+            and (a.get("email") or "").lower() == who["email"].lower()
+        if a.get("email") and not who["email"]:
+            raise VeshaError("the new login doesn't say whose it is: the old login is kept")
+        if a.get("email") and not renamed and not _is(a, who):
             raise VeshaError(f"that's {who['email']} ({who['org'] or 'no org'}), not {name} ({a['email']}): "
                              f"the old login is kept; sign in again and pick {a['email']}")
         for other, o in st["accounts"].items():
             if other != name and o.get("email") and (o.get("email"), o.get("org")) == (who["email"], who["org"]):
                 raise VeshaError(f"that's {other}'s account ({who['email']}): the old login is kept")
-        d = profile_dir(st, name)
         if d != MAIN_DIR:
             link_shared(d, config()["share_history"])
         dst = os.path.join(d, ".credentials.json")
-        with open(os.path.join(staged, ".credentials.json"), "rb") as f:
-            new_cred = f.read()
+        new_cred = read_credentials(staged)
         new_token = _refresh_token(os.path.join(staged, ".credentials.json"))
 
         def put():
-            tmp = dst + ".vesha-tmp"
-            with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "wb") as f:
-                f.write(new_cred)
-            os.replace(tmp, dst)
+            # the login only: MCP servers' and plugins' logins in the same file stay
+            write_private(dst, {**(read_credentials(d) or {}), **new_cred})
         put()
         _set_identity(MAIN_JSON if d == MAIN_DIR else os.path.join(d, ".claude.json"),
                       read_profile_json(staged).get("oauthAccount"))
@@ -317,6 +406,53 @@ def _set_identity(json_path, oauth):
     write_private(json_path, data, indent=2)
 
 
+def _finish_swap(st=None):
+    """Carries out the switch written down in swap.json, whole or from where
+    it was cut off, and forgets it. Every step can be done twice."""
+    try:
+        with open(_swap_file()) as f:
+            p = json.load(f)
+    except FileNotFoundError:
+        return
+    except ValueError:   # never written whole, so never begun
+        os.remove(_swap_file())
+        return
+    st = load() if st is None else st
+    name, main, accs = p["name"], p["main"], st["accounts"]
+    if name in accs and not accs[name].get("main"):   # (else it was done, up to forgetting it)
+        src = os.path.join(PROFILES, name)
+        token = (p["new"].get("claudeAiOauth") or {}).get("refreshToken")
+        here = read_credentials(MAIN_DIR) or {}
+        there = (here.get("claudeAiOauth") or {}).get("refreshToken")
+        swapped = there and (there == token or (p["new_id"] and read_profile_json(MAIN_DIR).get("oauthAccount") == p["new_id"]))
+        old = here if there and not swapped else p["old"]   # Claude may have renewed it since
+        if main:
+            # the target's profile folder becomes the old account's profile
+            dst = os.path.join(PROFILES, main)
+            if os.path.isdir(src) and not os.path.lexists(dst):
+                os.replace(src, dst)
+            os.makedirs(dst, mode=0o700, exist_ok=True)
+            if old:
+                write_private(os.path.join(dst, ".credentials.json"), old)
+            elif os.path.exists(os.path.join(dst, ".credentials.json")):
+                os.remove(os.path.join(dst, ".credentials.json"))
+            _set_identity(os.path.join(dst, ".claude.json"), p["old_id"])
+        if not swapped:   # replaced in one step, so a running claude never reads half a login
+            os.makedirs(MAIN_DIR, exist_ok=True)
+            write_private(os.path.join(MAIN_DIR, ".credentials.json"), p["new"])
+        _set_identity(MAIN_JSON, p["new_id"])
+        if main:
+            accs[main]["main"] = False
+        else:
+            shutil.rmtree(src, ignore_errors=True)
+        accs[name]["main"] = True
+        st["default"] = name
+        st["switched_at"] = time.time()   # the live feed ignores the old login's numbers after this
+        save(st)
+    os.remove(_swap_file())
+
+
+@one_at_a_time
 def activate(st, name, force=False):
     """Makes `name` the active account. Its login moves into ~/.claude, which
     every `claude` reads (running sessions too, from their next request), and
@@ -339,65 +475,40 @@ def activate(st, name, force=False):
                          f"profile and would lose {'its' if busy == 1 else 'their'} login: close {'it' if busy == 1 else 'them'}, "
                          f"or vesha switch {name} --force")
     main_cred = os.path.join(MAIN_DIR, ".credentials.json")
-    if main is None:   # ~/.claude holds no account vesha knows: just move this one in
-        if os.path.exists(main_cred):
-            raise VeshaError("~/.claude holds a login vesha doesn't know: vesha add <name> --current first")
-        os.makedirs(MAIN_DIR, exist_ok=True)
-        os.replace(os.path.join(src, ".credentials.json"), main_cred)
-        _set_identity(MAIN_JSON, read_profile_json(src).get("oauthAccount"))
-        shutil.rmtree(src, ignore_errors=True)
-        accs[name]["main"] = True
-        st["default"] = name
-        st["switched_at"] = time.time()
-        save(st)
+    if main is None and os.path.exists(main_cred):
+        raise VeshaError("~/.claude holds a login vesha doesn't know: vesha add <name> --current first")
+    old_cred = None
+    if main:
+        old_cred = read_credentials(MAIN_DIR)
+        if old_cred is None and os.path.exists(main_cred):
+            raise VeshaError("can't read the login in ~/.claude/.credentials.json: look at that file first")
+        # Claude renews a token by rewriting ~/.claude's file: don't swap in the
+        # middle of that (the renewed old login would land on top of the new one).
+        exp = ((old_cred or {}).get("claudeAiOauth") or {}).get("expiresAt", 0) / 1000
+        if running_profiles().get(os.path.realpath(MAIN_DIR)) and 0 < exp - time.time() < 120 and not force:
+            raise VeshaError("Claude is about to renew the active login: try again in two minutes")
+        dst = os.path.join(PROFILES, main)
+        if os.path.lexists(dst):
+            raise VeshaError(f"{dst.replace(HOME, '~')} is in the way: move it aside first")
+    new_cred = read_credentials(src)
+    if not new_cred:
+        raise VeshaError(f"{name}'s login can't be read: vesha login {name}")
+    # Both logins are written down first: from here on, whatever cuts this
+    # off (a crash, a full disk), the next vesha finishes it.
+    write_private(_swap_file(), {"name": name, "main": main, "old": old_cred, "new": new_cred,
+                                 "old_id": read_profile_json(MAIN_DIR).get("oauthAccount") if main else None,
+                                 "new_id": read_profile_json(src).get("oauthAccount")}, sync=True)
+    _finish_swap(st)
+    if main is None:
         return None
-    # Claude renews a token by rewriting ~/.claude's file: don't swap in the
-    # middle of that (the renewed old login would land on top of the new one).
-    try:
-        with open(main_cred) as f:
-            exp = (json.load(f).get("claudeAiOauth") or {}).get("expiresAt", 0) / 1000
-    except (OSError, ValueError):
-        exp = 0
-    if running_profiles().get(os.path.realpath(MAIN_DIR)) and 0 < exp - time.time() < 120 and not force:
-        raise VeshaError("Claude is about to renew the active login: try again in two minutes")
-    dst = os.path.join(PROFILES, main)
-    if os.path.lexists(dst):
-        raise VeshaError(f"{dst.replace(HOME, '~')} is in the way: move it aside first")
-    old_identity = read_profile_json(MAIN_DIR).get("oauthAccount")
-    new_identity = read_profile_json(src).get("oauthAccount")
-    with open(main_cred, "rb") as f:
-        old_cred = f.read()
-    with open(os.path.join(src, ".credentials.json"), "rb") as f:
-        new_cred = f.read()
-    new_token = _refresh_token(os.path.join(src, ".credentials.json"))
-    # 1. the target's profile folder becomes the old account's profile
-    os.replace(src, dst)
-    # 2. the old login goes there, the new one into ~/.claude; each file is
-    #    replaced in one step, so a running claude never reads half a swap
-    for path, data in ((os.path.join(dst, ".credentials.json"), old_cred), (main_cred, new_cred)):
-        tmp = path + ".vesha-tmp"
-        with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "wb") as f:
-            f.write(data)
-        os.replace(tmp, path)
-    _set_identity(os.path.join(dst, ".claude.json"), old_identity)
-    _set_identity(MAIN_JSON, new_identity)
-    accs[main]["main"] = False
-    accs[name]["main"] = True
-    st["default"] = name
-    st["switched_at"] = time.time()   # the live feed ignores the old login's numbers after this
-    save(st)
-    # 3. a claude that was renewing the old token as we swapped would have
-    #    written it over the new login: put things right if so
+    # a claude that was renewing the old token as we swapped would have
+    # written it over the new login: put things right if so
+    new_token = (new_cred.get("claudeAiOauth") or {}).get("refreshToken")
     time.sleep(0.8)
     now = _refresh_token(main_cred)
     if now and now != new_token:   # ~/.claude now holds the old account, renewed: that's the copy to keep
-        with open(main_cred, "rb") as f:
-            renewed_old = f.read()
-        for path, data in ((os.path.join(dst, ".credentials.json"), renewed_old), (main_cred, new_cred)):
-            tmp = path + ".vesha-tmp"
-            with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "wb") as f:
-                f.write(data)
-            os.replace(tmp, path)
+        write_private(os.path.join(dst, ".credentials.json"), read_credentials(MAIN_DIR))
+        write_private(main_cred, new_cred)
     return main
 
 
@@ -457,6 +568,7 @@ def link_shared(d, share_history=True):
         os.symlink(src, dst)
 
 
+@one_at_a_time
 def adopt_main(st, name):
     """Registers the account already signed in to ~/.claude, in place."""
     if any(a.get("main") for a in st["accounts"].values()):
@@ -480,7 +592,10 @@ def new_profile(st, name):
     return d
 
 
+@one_at_a_time
 def register(st, name, d):
+    if name in st["accounts"]:
+        raise VeshaError(f"there's already an account called {name}")
     who = identity(d)
     if not who["signed_in"]:
         raise VeshaError("no login in the profile: the sign-in didn't finish")
@@ -543,30 +658,39 @@ def _sign_out_main():
             return
 
 
-def remove(st, name, force=False):
+@one_at_a_time
+def remove(st, name, force=False, was_main=None):
     """Forgets an account and deletes its login. The account in ~/.claude is
     never just forgotten (its login would stay there, one vesha doesn't know,
     and every switch would refuse): the next account that isn't paused moves
-    in first (core.activate), or, with none, ~/.claude is signed out."""
+    in first (core.activate), or, with none, ~/.claude is signed out.
+    `was_main`: what it was when the user was asked; a switch since then
+    makes it another question."""
     a = st["accounts"].get(name)
     if not a:
         raise VeshaError(f"no account called {name}")
+    if was_main is not None and bool(was_main) != bool(a.get("main")):
+        raise VeshaError("the active account changed while you were asked: nothing was removed, run it again")
+    check_owner(st, name)
+    signed_out = False
     if a.get("main"):
         succ = remove_successor(st, name)
         if succ:
             activate(st, succ, force=force)   # name's login moves out to its own profile, deleted below
         else:
             _sign_out_main()
-            a["main"] = False
+            a["main"], signed_out = False, True
             st["default"] = None
     shutil.rmtree(os.path.join(PROFILES, name), ignore_errors=True)
     del st["accounts"][name]
     st["folders"] = {f: n for f, n in st["folders"].items() if n != name}
     if st["default"] == name:
-        st["default"] = next((n for n, x in st["accounts"].items() if x.get("main")), None)
+        st["default"] = next((n for n, x in st["accounts"].items() if x.get("main")), None if a.get("main") or signed_out
+                             else next(iter(st["accounts"]), None))
     save(st)
 
 
+@one_at_a_time
 def rename(st, old, new):
     check_name(new)
     if old not in st["accounts"]:
@@ -603,9 +727,10 @@ def resolve(st, cwd=None, env=None):
         return best[1], f"folder {best[0].replace(HOME, '~')}"
     if st["default"] in st["accounts"]:
         return st["default"], "the default"
-    return None, "no accounts yet"
+    return None, "no account is active: vesha switch <account>" if st["accounts"] else "no accounts yet"
 
 
+@one_at_a_time
 def map_folder(st, name, folder):
     if name not in st["accounts"]:
         raise VeshaError(f"no account called {name}")
@@ -617,6 +742,7 @@ def map_folder(st, name, folder):
     return f
 
 
+@one_at_a_time
 def unmap_folder(st, folder):
     f = os.path.realpath(os.path.expanduser(folder))
     keys = [k for k in st["folders"] if os.path.realpath(os.path.expanduser(k)) == f]
@@ -1142,6 +1268,7 @@ def _write_settings(settings):
 
 
 # ===================================================================== claude-swap import
+@one_at_a_time
 def import_cswap(st, names=None):
     """Brings claude-swap's accounts across: the one signed in to ~/.claude
     becomes the main account; every other gets its own profile with its
@@ -1279,10 +1406,11 @@ class SignIn:
         self.name, self.email, self.again = name, email.strip(), again
         if again and name not in st["accounts"]:
             raise VeshaError(f"no account called {name}")
+        claude = real_claude()   # before a folder is made for it
         self.dir = staging_dir(name) if again else new_profile(st, name)
         self.raw, self.url, self.code_sent, self.exit = b"", None, False, None
         self.started = time.time()
-        args = [real_claude(), "auth", "login", "--claudeai"] + (["--email", self.email] if self.email else [])
+        args = [claude, "auth", "login", "--claudeai"] + (["--email", self.email] if self.email else [])
         pid, fd = pty.fork()
         if pid == 0:   # the child: Claude Code's sign-in, in the new profile
             os.environ["CLAUDE_CONFIG_DIR"] = self.dir
@@ -1328,10 +1456,16 @@ class SignIn:
 
     def cancel(self):
         if not self.done:
-            try:
-                os.kill(self.pid, 15)
-            except OSError:
-                pass
+            for sig in (15, 9):   # gone for sure first: it may be writing the login
+                try:
+                    os.kill(self.pid, sig)
+                except OSError:
+                    pass
+                end = time.time() + 1
+                while not self.done and time.time() < end:
+                    time.sleep(0.02)
+                if self.done:
+                    break
         shutil.rmtree(self.dir, ignore_errors=True)
 
     def finish(self, st):
@@ -1343,6 +1477,7 @@ class SignIn:
         try:
             return register(st, self.name, self.dir)
         except VeshaError:
-            shutil.rmtree(self.dir, ignore_errors=True)
+            if self.name not in st["accounts"]:
+                shutil.rmtree(self.dir, ignore_errors=True)
             raise
 

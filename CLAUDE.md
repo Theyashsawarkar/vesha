@@ -12,6 +12,10 @@ it must work without Vayu.
   resolution, usage, tokens, wrapper, the status line feed (`vesha feed`,
   ADR 11: live limits from Claude Code); `vesha/watch.py` watcher;
   `vesha/tui.py` switcher; `vesha/ui.py` output helpers.
+- **Whatever moves a login or changes the accounts goes through `core.changing`**
+  (one lock, the accounts read again) and `core.check_owner` before it
+  overwrites or deletes one (ADR 13); `NothingLost` in the tests cuts it off
+  at every step.
 - **Never print, log or copy a token**, and never refresh one while Claude
   runs on that profile (ADR 3). Keep real emails out of output you show,
   tests and screenshots (use example.com).

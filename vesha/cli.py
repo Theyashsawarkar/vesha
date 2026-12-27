@@ -368,7 +368,7 @@ def cmd_which(ctx):
         ui.out(json.dumps({"account": name, "why": why, "env": core.env_for(st, name) if name else {}}))
         return 0
     if not name:
-        raise VeshaError("no accounts yet")
+        raise VeshaError(why)
     ui.out(f"{c(name, 'peach', bold=True)}  {c(why, 'dim')}  {c(st['accounts'][name].get('email', ''), 'sub')}")
     return 0
 
@@ -464,10 +464,11 @@ def cmd_pause(ctx, on):
     if not ctx.args:
         raise VeshaError("which account?")
     st = core.load()
-    for n in ctx.args:
-        need(st, n)["paused"] = on
-        ui.ok(f"{c(n, 'text', bold=True)} " + ("won't be picked by automatic switching" if on else "can be picked again"))
-    core.save(st)
+    with core.changing(st):
+        for n in ctx.args:
+            need(st, n)["paused"] = on
+            ui.ok(f"{c(n, 'text', bold=True)} " + ("won't be picked by automatic switching" if on else "can be picked again"))
+        core.save(st)
     return 0
 
 
@@ -516,11 +517,11 @@ def relogin(st, name):
         state, f"its login is good for {core.days_left(left)}")
     ui.note(why + (f": sign in as {c(a['email'], 'text', bold=True)}" + (f" ({a['org']})" if a.get("org") else "")
                    if a.get("email") else "") + " in the browser tab that opens")
+    claude = core.real_claude()
     staged = core.staging_dir(name)
     env = dict(os.environ, CLAUDE_CONFIG_DIR=staged)
     try:
-        subprocess.run([core.real_claude(), "auth", "login", "--claudeai"] + (["--email", a["email"]] if a.get("email") else []),
-                       env=env)
+        subprocess.run([claude, "auth", "login", "--claudeai"] + (["--email", a["email"]] if a.get("email") else []), env=env)
     except KeyboardInterrupt:
         shutil.rmtree(staged, ignore_errors=True)
         raise VeshaError(f"cancelled: {name}'s old login is kept") from None
@@ -534,6 +535,8 @@ def relogin(st, name):
 def relogin_due(st):
     """`vesha login` with no name: signs in again every account that's signed
     out or whose login ends within core.EXPIRING_DAYS, most urgent first."""
+    if not st["accounts"]:
+        raise VeshaError("no accounts yet: vesha add <name>")
     due = core.needs_login(st)
     if not due:
         soonest = min((core.login_state(st, n)[1] for n in st["accounts"] if core.login_state(st, n)[1]), default=None)
@@ -579,9 +582,10 @@ def cmd_repair(ctx):
     ui.out()
     if not ui.confirm(assume=True if ctx.yes else None):
         return 1
-    for _, act in plan:
-        act(st)
-    core.save(st)
+    with core.changing(st):
+        for _, act in core.repair_plan(st):
+            act(st)
+        core.save(st)
     notify_bar()
     ui.ok("repaired")
     for n, a in st["accounts"].items():
@@ -604,7 +608,7 @@ def cmd_remove(ctx):
     if not ui.confirm(f"Remove {name}?", default=False, assume=True if ctx.yes else None):
         ui.warn("nothing changed")
         return 1
-    core.remove(st, name, force="--force" in ctx.flags)
+    core.remove(st, name, force="--force" in ctx.flags, was_main=main)
     notify_bar()
     if main and not succ:
         ui.ok(f"removed {c(name, 'text', bold=True)}" + c("   ~/.claude is signed out: vesha switch <account> signs one in", "dim"))

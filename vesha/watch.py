@@ -151,15 +151,16 @@ def login_notices(st, warned, now=None):
     now = now or time.time()
     out = []
     for n in st["accounts"]:
-        who = core.identity(core.profile_dir(st, n))
-        exp = who["login_expires"]
-        if not who["signed_in"] or not exp:
+        cred = (core.read_credentials(core.profile_dir(st, n)) or {}).get("claudeAiOauth") or {}
+        exp = (cred.get("refreshTokenExpiresAt") or 0) / 1000
+        if not exp:
             continue
         bucket = next((label for secs, label in LOGIN_NOTICE if exp - now < secs), None)
         key, said = f"{n}@login", ("login", (bucket or "", int(exp)))
         if bucket and warned.get(key) != said:
-            out.append((f"Claude: {n}'s login ends in {core.days_left(exp - now)}",
-                        "Run vesha login to sign it in again (or A in the switcher); sessions keep working."))
+            out.append((f"Claude: {n}'s login " + ("has ended" if exp <= now else f"ends in {core.days_left(exp - now)}"),
+                        "Run vesha login to sign it in again (or A in the switcher)"
+                        + ("." if exp <= now else "; sessions keep working.")))
         if bucket:
             warned[key] = said
     return out

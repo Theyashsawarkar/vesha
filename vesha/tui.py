@@ -264,6 +264,7 @@ class App:
         self.signin = None   # a core.SignIn while an account signs in
         self.code_buf = ""
         self.problems, self.running, self.logins = {}, {}, {}
+        self.looked, self.state_at = 0, 0   # look()
         self.frame = 0
         self.cwd = os.getcwd()
         self.after = None   # an action to run after leaving curses
@@ -423,9 +424,7 @@ class App:
             self.put(0, 0, "vesha needs a bigger window (72×16)", self.a("yellow", True))
             self.scr.refresh()
             return
-        self.problems = core.login_problems(self.st)
-        self.logins = {n: core.login_state(self.st, n) for n in self.st["accounts"]}
-        self.running = core.running_profiles()
+        self.look()
         self.draw_tabs(w)
         top, bottom = 3, h - 2   # panes between the tab strip and the status line
         names = self.names()
@@ -822,10 +821,6 @@ class App:
         self.toast_msg, self.toast_at, self.toast_kind = msg, time.time(), kind
 
     # ---------------------------------------------------------------- actions
-    def save_reload(self):
-        core.save(self.st)
-        self.st = core.load()
-
     def act_switch(self):
         n = self.current()
         if not n:
@@ -845,9 +840,14 @@ class App:
     def act_pause(self):
         n = self.current()
         if n:
-            acc = self.st["accounts"][n]
-            acc["paused"] = not acc.get("paused")
-            self.save_reload()
+            with core.changing(self.st):
+                acc = self.st["accounts"].get(n)
+                if acc:
+                    acc["paused"] = not acc.get("paused")
+                    core.save(self.st)
+            if not acc:
+                self.toast(f"no account called {n}", "err")
+                return
             self.toast(f"{n} " + ("won't be picked by auto-switching" if self.st["accounts"][n]["paused"] else "can be picked again"))
 
     def act_map(self):
@@ -889,7 +889,8 @@ class App:
         if not n:
             return
         try:
-            succ, what = core.remove_plan(self.st, n)
+            self.st = core.load()   # what's on screen may be old
+            succ, _ = core.remove_plan(self.st, n)
         except core.VeshaError as e:
             self.toast(str(e), "err")
             return
@@ -897,7 +898,7 @@ class App:
 
         def do():
             try:
-                core.remove(self.st, n)
+                core.remove(self.st, n, was_main=main)
             except core.VeshaError as e:
                 self.st = core.load()
                 self.toast(str(e), "err")
@@ -905,7 +906,9 @@ class App:
             self.st = core.load()
             self.sel["accounts"] = max(0, min(self.sel["accounts"], len(self.names()) - 1))
             self.toast(f"✓ removed {n}" + (f": {succ} is active" if succ else ": ~/.claude is signed out" if main else ""))
-        self.ask(f"Remove {n}? " + "; ".join(what) + ".", do)
+        # one line: short enough to be read to its end (`vesha remove` says more)
+        then = f", {succ} becomes active" if succ else ", ~/.claude is signed out" if main else ""
+        self.ask(f"Remove {n}? Its login is deleted{then}", do)
 
     def act_rename(self):
         n = self.current()
@@ -1233,15 +1236,31 @@ class App:
         self.focus = "accounts"
         self.sel["accounts"] = nxt
 
+    def look(self):
+        """What changes without a key: who is signed in, what runs, an account switched elsewhere. At most every two seconds."""
+        if time.time() - self.looked < 2:
+            return
+        self.looked = time.time()
+        try:
+            changed = os.stat(core.STATE).st_mtime_ns
+        except OSError:
+            changed = 0
+        if changed != self.state_at and self.mode == "NORMAL" and not self.signin:
+            self.state_at, self.st = changed, core.load()
+        self.problems = core.login_problems(self.st)
+        self.logins = {n: core.login_state(self.st, n) for n in self.st["accounts"]}
+        self.running = core.running_profiles()
+
     def loop(self):
         curses.curs_set(0)
-        self.scr.timeout(100)
         self.scr.keypad(True)
         curses.set_escdelay(25)
         while True:
             self.frame += 1
             self.signin_poll()
             self.draw()
+            # ten times a second only while something moves on screen; else once: open and idle costs next to nothing
+            self.scr.timeout(100 if self.loading or self.signin or self.machine.pending else 1000)
             try:
                 ch = self.scr.get_wch()
             except curses.error:
@@ -1250,6 +1269,7 @@ class App:
                 return
             if ch == curses.KEY_RESIZE:
                 continue
+            self.looked = 0   # what a key did shows at once
             if not self.key(ch):
                 return
             if self.after:
@@ -1268,6 +1288,9 @@ def run():
             curses.wrapper(main)
         except KeyboardInterrupt:
             return 130
+        finally:
+            if holder.get("app") and holder["app"].signin:   # left in the middle of a sign-in
+                holder["app"].signin.cancel()
         app = holder.get("app")
         if not app or not app.after:
             return 0
