@@ -873,6 +873,11 @@ class NothingLost(unittest.TestCase):
         c["claudeAiOauth"].update(refreshToken="", accessToken="", refreshTokenExpiresAt=0)
         core.write_private(os.path.join(d, ".credentials.json"), c)
 
+    def test_claude_gives_up_on_the_old_login_right_after_the_switch(self):
+        with mock.patch.object(core.time, "sleep", lambda s: self.end(self.main)):   # it writes the emptied file over the new one
+            core.activate(core.load(), "b")
+        self.assertEqual(self.where(), {"a": "rt-a", "b": "rt-b"})
+
     def test_two_accounts_signed_in_at_the_same_time(self):
         for apart in (0, 400, 4000, 9000):
             with self.subTest(apart=apart):

@@ -580,9 +580,9 @@ def activate(st, name, force=False):
     # written it over the new login: put things right if so
     time.sleep(0.8)
     now = read_credentials(MAIN_DIR)
-    if _token(now) and not _telling_apart(new_cred, old_cred)(now, new_cred):
-        # ~/.claude now holds the old account, renewed: that's the copy to keep
-        write_private(os.path.join(dst, ".credentials.json"), now)
+    if now is not None and not _telling_apart(new_cred, old_cred)(now, new_cred):
+        if _token(now):   # the old account, renewed: that's the copy to keep. (Emptied: it could not be renewed.)
+            write_private(os.path.join(dst, ".credentials.json"), now)
         write_private(main_cred, new_cred)
     return main
 
