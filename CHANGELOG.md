@@ -13,7 +13,7 @@ Newest first. Releases are tags (`vX.Y.Z`) with `VERSION` in `vesha/__init__.py`
 - An account whose organisation wasn't recorded, or was renamed, can be signed in again.
 - **The switcher left open costs next to nothing**: 0.9 % of a core instead of 13 % (two accounts, measured on the same machine). It redrew and searched the running programs ten times a second; now it does so when something changes, and it notices a switch made elsewhere.
 - The switcher's question before a removal fits on its line.
-- What a sign-in that was killed left behind is cleaned up. An ended login says "signed out".
+- What a sign-in that was killed left behind is cleaned up. An ended login says "signed out", and `vesha switch` to it says how to sign in instead of moving an empty login in.
 
 ## v0.7.1 -- 2026-12-20
 

@@ -419,13 +419,21 @@ def _set_identity(json_path, oauth):
     write_private(json_path, data, indent=2)
 
 
+def _token(cred):
+    """What this login is renewed with, or ''. Claude keeps the file of a login
+    that has ended and empties it; MCP servers' logins may be all that's left."""
+    o = (cred or {}).get("claudeAiOauth") or {}
+    return o.get("refreshToken") or o.get("accessToken") or ""
+
+
 def _same_login(a, b):
     """Are these credentials one login, renewed or not? A renewal gives it new
-    tokens and leaves the day it ends alone."""
-    a, b = ((x or {}).get("claudeAiOauth") or {} for x in (a, b))
-    ends = a.get("refreshTokenExpiresAt")
-    return bool(a.get("refreshToken")) and (a["refreshToken"] == b.get("refreshToken")
-                                            or bool(ends) and ends == b.get("refreshTokenExpiresAt"))
+    tokens and leaves the day it ends alone (Claude works it out again, so
+    give or take a few seconds)."""
+    if not _token(a) or not _token(b):
+        return False
+    ends = [((x.get("claudeAiOauth") or {}).get("refreshTokenExpiresAt") or 0) for x in (a, b)]
+    return _token(a) == _token(b) or all(ends) and abs(ends[0] - ends[1]) < 5000
 
 
 def _swap_note():
@@ -433,7 +441,7 @@ def _swap_note():
     try:
         with open(_swap_file()) as f:
             p = json.load(f)
-        ok = NAME.match(p["name"]) and (p["main"] is None or NAME.match(p["main"])) and p["new"]["claudeAiOauth"]["refreshToken"] \
+        ok = isinstance(p["new"], dict) and NAME.match(p["name"]) and (p["main"] is None or NAME.match(p["main"])) and _token(p["new"]) \
             and all(p[k] is None or isinstance(p[k], dict) for k in ("old", "old_id", "new_id"))
     except FileNotFoundError:
         return None
@@ -466,13 +474,20 @@ def _finish_swap(st=None):
             return max((c for c in files if _same_login(c, login)), default=login,
                        key=lambda c: (c.get("claudeAiOauth") or {}).get("expiresAt") or 0)
         new, old = latest(p["new"]), latest(p["old"]) if p["old"] else None
-        moved_on = active != main or (here and not _same_login(here, new) and not _same_login(here, old))
-        if moved_on:   # something else switched since (an older vesha, a /login): only see that neither login is gone
-            for n, login in ((name, new), (main, old)):
-                if n in accs and login and not any(_same_login(c, login) for c in files):
-                    os.makedirs(os.path.join(PROFILES, n), mode=0o700, exist_ok=True)
-                    write_private(os.path.join(PROFILES, n, ".credentials.json"), login)
+        if active != main or (_token(here) and not _same_login(here, new) and not _same_login(here, old)):
+            # Something else switched since (an older vesha, a /login): only see that neither login is gone. Each goes to
+            # its own profile, the incoming one first: it may sit in the folder that became the other's.
+            for n, login, who in ((name, new, p["new_id"]), (main, old, p["old_id"])):
+                d = os.path.join(PROFILES, n or "")
+                there = read_credentials(d) if n else None
+                if n in accs and _token(login) and not _same_login(here, login) and not _same_login(there, login) \
+                        and (not _token(there) or _same_login(there, new)):   # (a newer sign-in there stays)
+                    os.makedirs(d, mode=0o700, exist_ok=True)
+                    write_private(os.path.join(d, ".credentials.json"), login)
+                    _set_identity(os.path.join(d, ".claude.json"), who)
         else:
+            if new != p["new"] or old != p["old"]:   # renewed since: the note must not know less than the files it's for
+                write_private(_swap_file(), {**p, "new": new, "old": old}, sync=True)
             if main:
                 # the target's profile folder becomes the old account's profile
                 if os.path.isdir(src) and not os.path.lexists(dst):
@@ -537,21 +552,23 @@ def activate(st, name, force=False):
         if os.path.lexists(dst):
             raise VeshaError(f"{dst.replace(HOME, '~')} is in the way: move it aside first")
     new_cred = read_credentials(src)
-    if not new_cred:
-        raise VeshaError(f"{name}'s login can't be read: vesha login {name}")
+    if not _token(new_cred):
+        raise VeshaError(f"{name} is signed out: vesha login {name}")
     # Both logins are written down first: from here on, whatever cuts this
     # off (a crash, a full disk), the next vesha finishes it.
     write_private(_swap_file(), {"name": name, "main": main, "old": old_cred, "new": new_cred,
                                  "old_id": read_profile_json(MAIN_DIR).get("oauthAccount") if main else None,
                                  "new_id": read_profile_json(src).get("oauthAccount")}, sync=True)
     _finish_swap(st)
+    if not accs[name].get("main"):
+        raise VeshaError(f"~/.claude changed at that very moment: nothing was switched, try vesha switch {name} again")
     if main is None:
         return None
     # a claude that was renewing the old token as we swapped would have
     # written it over the new login: put things right if so
     time.sleep(0.8)
     now = read_credentials(MAIN_DIR)
-    if now and not _same_login(now, new_cred):   # ~/.claude now holds the old account, renewed: that's the copy to keep
+    if _token(now) and not _same_login(now, new_cred):   # ~/.claude now holds the old account, renewed: that's the copy to keep
         write_private(os.path.join(dst, ".credentials.json"), now)
         write_private(main_cred, new_cred)
     return main
@@ -663,7 +680,7 @@ def remove_successor(st, name):
     for k in range(1, len(names) + 1):
         n = names[(i + k) % len(names)]
         if n != name and not st["accounts"][n].get("paused") and not st["accounts"][n].get("main") \
-                and os.path.exists(os.path.join(PROFILES, n, ".credentials.json")):
+                and _token(read_credentials(os.path.join(PROFILES, n))):
             return n
     return None
 

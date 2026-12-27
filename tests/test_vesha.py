@@ -716,14 +716,15 @@ class NothingLost(unittest.TestCase):
 
     @staticmethod
     def ends(login):   # each login ends at its own time, far off
-        return 4102444800000 + sum(map(ord, login))
+        return 4102444800000 + sum(map(ord, login)) * 60000
 
     def renew(self, d):
         """Claude renews the login it finds there: other tokens, the same end."""
         c = core.read_credentials(d)
         if c:
             o = c["claudeAiOauth"]
-            o.update(refreshToken=o["refreshToken"] + "+", expiresAt=o["expiresAt"] + 1)
+            o.update(refreshToken=o["refreshToken"] + "+", expiresAt=o["expiresAt"] + 1,
+                     refreshTokenExpiresAt=o["refreshTokenExpiresAt"] - 400)   # worked out again, a little off
             core.write_private(os.path.join(d, ".credentials.json"), c)
 
     def staged(self, who):
@@ -858,6 +859,58 @@ class NothingLost(unittest.TestCase):
                 with mock.patch("urllib.request.urlopen", answer):
                     core._refresh(d, core.read_credentials(d))
                 self.assertEqual(self.where(), {"a": "rt-a", "b": "rt-b", who: f"rt-{who}+"})
+
+    def end(self, d):
+        """A login that has ended: Claude keeps the file, and what else is in it, and empties the tokens."""
+        c = core.read_credentials(d)
+        c["claudeAiOauth"].update(refreshToken="", accessToken="", refreshTokenExpiresAt=0)
+        core.write_private(os.path.join(d, ".credentials.json"), c)
+
+    def test_the_active_login_has_ended(self):
+        for act, left in ((lambda: core.activate(core.load(), "b"), {"a": None, "b": "rt-b"}),
+                          (lambda: core.remove(core.load(), "a"), {"b": "rt-b"})):
+            self.tearDown()
+            self.setUp()
+            self.end(self.main)
+            act()
+            self.assertEqual({n: t or None for n, t in self.where().items()}, left)
+            self.assertTrue(core.load()["accounts"]["b"]["main"])
+            self.assertFalse(os.path.exists(os.path.join(self.prof, "b")))   # in one place only
+            self.sane()
+
+    def test_a_switch_from_an_ended_login_cut_off_anywhere(self):
+        self.end(self.main)
+        self.cut_everywhere(lambda: core.activate(core.load(), "b"), lambda: self.assertEqual(self.where()["b"], "rt-b"))
+
+    def test_the_next_login_has_ended_or_is_none(self):
+        b = os.path.join(self.prof, "b")
+        for spoil in (lambda: self.end(b), lambda: core.write_private(os.path.join(b, ".credentials.json"), {"mcpOAuth": {"x": 1}})):
+            spoil()
+            with self.assertRaisesRegex(core.VeshaError, "vesha login b"):
+                core.activate(core.load(), "b")
+            self.assertEqual(self.where()["a"], "rt-a")
+            self.assertEqual([x for x in os.listdir(self.state) if "swap" in x], [])
+        core.remove(core.load(), "a")   # b can't take over: ~/.claude is signed out
+        self.assertIsNone(core.load()["default"])
+        self.assertEqual(list(core.load()["accounts"]), ["b"])
+
+    def test_cut_off_and_then_someone_vesha_does_not_know_signs_in(self):
+        cred = ".credentials.json"
+        want = []
+
+        def stranger():   # claude's /login replaces what is in ~/.claude, as it always does
+            with open(core.STATE) as f:
+                b_active = json.load(f)["default"] == "b"
+            want[:] = ["rt-a"] * os.path.exists(core._swap_file()) + ["rt-b"] * (not b_active)
+            self.login(self.main, "stranger")
+
+        def check():
+            core.load()   # the next vesha
+            kept = [core._refresh_token(os.path.join(self.prof, n, cred)) for n in "ab"]
+            for login in want:
+                self.assertIn(login, kept)
+            self.assertEqual(core._refresh_token(os.path.join(self.main, cred)), "rt-stranger")
+        self.cut_everywhere(lambda: core.activate(core.load(), "b"), check, stranger, sane=False)
 
     def test_reading_waits_for_the_note_not_for_the_lock(self):
         held, go = threading.Event(), threading.Event()
