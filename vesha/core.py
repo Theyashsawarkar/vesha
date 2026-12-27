@@ -87,25 +87,26 @@ def migrate():
         pass
 
 
-_changing = False
+_changing = threading.local()   # .now: this thread holds the lock
 
 
 @contextlib.contextmanager
-def changing(st=None):
+def changing(st=None, wait=True):
     """Around everything that moves a login or changes the accounts: one at a
     time, over every vesha on the machine, and on the accounts as they are
     *now*: `st` is read again first, because it may date from before a
     question, a browser sign-in or an hour in the switcher, and the watcher
     switches meanwhile. A switch that was cut off is finished first."""
-    global _changing
-    if _changing:
+    if getattr(_changing, "now", False):
         yield
         return
     os.makedirs(DATA, exist_ok=True)
     with open(os.path.join(DATA, "accounts.lock"), "a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        _changing = True
+        fcntl.flock(lock, fcntl.LOCK_EX if wait else fcntl.LOCK_EX | fcntl.LOCK_NB)
+        _changing.now = True
         try:
+            with contextlib.suppress(FileNotFoundError):
+                os.remove(_swap_file() + ".vesha-tmp")   # a note cut off while it was written: it holds logins
             _finish_swap()
             if st is not None and os.path.exists(STATE):
                 fresh = load()
@@ -113,7 +114,7 @@ def changing(st=None):
                 st.update(fresh)
             yield
         finally:
-            _changing = False
+            _changing.now = False
 
 
 def one_at_a_time(fn):
@@ -130,9 +131,16 @@ def _swap_file():
 
 def load():
     migrate()
-    if not _changing and os.path.exists(_swap_file()):   # a switch under way, or one that was cut off
-        with changing():
-            pass
+    end = time.time() + 10
+    while not getattr(_changing, "now", False) and os.path.exists(_swap_file()) and time.time() < end:
+        # a switch under way (gone in a moment: no need to wait for the lock, which it keeps longer), or one that was cut off
+        try:
+            with changing(wait=False):
+                break
+        except BlockingIOError:
+            time.sleep(0.01)
+        except OSError:
+            break   # a full disk may keep it unfinished: reading, and starting claude, go on
     try:
         with open(STATE) as f:
             st = json.load(f)
@@ -147,7 +155,9 @@ def load():
 def write_private(path, data, sync=False, **dump):
     """Writes JSON readable only by you (0600 from creation), atomically."""
     tmp = path + ".vesha-tmp"
-    with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
+    with contextlib.suppress(FileNotFoundError):
+        os.remove(tmp)   # one left behind, or a link: never written through
+    with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as f:
         json.dump(data, f, **dump)
         if sync:
             f.flush()
@@ -271,7 +281,7 @@ def staging_dir(name):
 
 def clean_staging():
     base = os.path.join(DATA, "signin")
-    for x in os.listdir(base) if os.path.isdir(base) else ():
+    for x in os.listdir(base) if os.path.isdir(base) and not os.path.islink(base) else ():
         try:
             pid, born = (int(v) for v in x.rsplit("-", 2)[1:])
         except ValueError:
@@ -293,11 +303,14 @@ def check_owner(st, name):
     who = identity(d)
     if not who["signed_in"] or _is(st["accounts"][name], who):
         return
+    way = "run vesha repair first"
     for other, a in st["accounts"].items():
-        if other != name and a.get("email") and _is(a, who) and identity(profile_dir(st, other))["signed_in"]:
-            return   # a copy: that account has its own
-    raise VeshaError(f"{d.replace(HOME, '~')} holds {who['email']}'s login ({who['org'] or 'no org'}), not {name}'s: "
-                     "run vesha repair first")
+        if other != name and a.get("email") and _is(a, who):
+            own = identity(profile_dir(st, other))
+            if own["signed_in"] and _is(a, own):
+                return   # a copy: that account has its own
+            way = f"sign {other} in first (vesha login {other})" if not own["signed_in"] and d != MAIN_DIR else way
+    raise VeshaError(f"{d.replace(HOME, '~')} holds {who['email']}'s login ({who['org'] or 'no org'}), not {name}'s: {way}")
 
 
 @one_at_a_time
@@ -315,10 +328,11 @@ def install_login(st, name, staged):
         if not who["signed_in"]:
             raise VeshaError("the sign-in didn't finish: the old login is kept")
         d = profile_dir(st, name)   # where its login is now: a switch may have come while the browser was open
-        check_owner(st, name)
         was, now = (read_profile_json(x).get("oauthAccount") or {} for x in (d, staged))
         renamed = was.get("organizationUuid") and was.get("organizationUuid") == now.get("organizationUuid") \
             and (a.get("email") or "").lower() == who["email"].lower()
+        if not renamed:
+            check_owner(st, name)
         if a.get("email") and not who["email"]:
             raise VeshaError("the new login doesn't say whose it is: the old login is kept")
         if a.get("email") and not renamed and not _is(a, who):
@@ -331,7 +345,6 @@ def install_login(st, name, staged):
             link_shared(d, config()["share_history"])
         dst = os.path.join(d, ".credentials.json")
         new_cred = read_credentials(staged)
-        new_token = _refresh_token(os.path.join(staged, ".credentials.json"))
 
         def put():
             # the login only: MCP servers' and plugins' logins in the same file stay
@@ -341,7 +354,7 @@ def install_login(st, name, staged):
                       read_profile_json(staged).get("oauthAccount"))
         # a session renewing the old token as we swapped would write it back over the new login
         time.sleep(0.8)
-        if _refresh_token(dst) != new_token:
+        if not _same_login(read_credentials(d), new_cred):
             put()
         a.update(email=who["email"], org=who["org"], plan=who["plan"])
         save(st)
@@ -406,49 +419,82 @@ def _set_identity(json_path, oauth):
     write_private(json_path, data, indent=2)
 
 
-def _finish_swap(st=None):
-    """Carries out the switch written down in swap.json, whole or from where
-    it was cut off, and forgets it. Every step can be done twice."""
+def _same_login(a, b):
+    """Are these credentials one login, renewed or not? A renewal gives it new
+    tokens and leaves the day it ends alone."""
+    a, b = ((x or {}).get("claudeAiOauth") or {} for x in (a, b))
+    ends = a.get("refreshTokenExpiresAt")
+    return bool(a.get("refreshToken")) and (a["refreshToken"] == b.get("refreshToken")
+                                            or bool(ends) and ends == b.get("refreshTokenExpiresAt"))
+
+
+def _swap_note():
+    """What swap.json says, or None. One that makes no sense is set aside: it may hold a login."""
     try:
         with open(_swap_file()) as f:
             p = json.load(f)
+        ok = NAME.match(p["name"]) and (p["main"] is None or NAME.match(p["main"])) and p["new"]["claudeAiOauth"]["refreshToken"] \
+            and all(p[k] is None or isinstance(p[k], dict) for k in ("old", "old_id", "new_id"))
     except FileNotFoundError:
-        return
-    except ValueError:   # never written whole, so never begun
-        os.remove(_swap_file())
+        return None
+    except (ValueError, KeyError, TypeError):
+        ok = False
+    if not ok:
+        os.replace(_swap_file(), _swap_file() + ".bad")
+        return None
+    return p
+
+
+def _finish_swap(st=None):
+    """Carries out the switch written down in swap.json, whole or from where
+    it was cut off, and forgets it. The files are the truth: Claude renews
+    logins in them meanwhile, so a login comes from the note only when no
+    file holds it any more. Every step can be done twice."""
+    p = _swap_note()
+    if not p:
         return
     st = load() if st is None else st
     name, main, accs = p["name"], p["main"], st["accounts"]
-    if name in accs and not accs[name].get("main"):   # (else it was done, up to forgetting it)
-        src = os.path.join(PROFILES, name)
-        token = (p["new"].get("claudeAiOauth") or {}).get("refreshToken")
-        here = read_credentials(MAIN_DIR) or {}
-        there = (here.get("claudeAiOauth") or {}).get("refreshToken")
-        swapped = there and (there == token or (p["new_id"] and read_profile_json(MAIN_DIR).get("oauthAccount") == p["new_id"]))
-        old = here if there and not swapped else p["old"]   # Claude may have renewed it since
-        if main:
-            # the target's profile folder becomes the old account's profile
-            dst = os.path.join(PROFILES, main)
-            if os.path.isdir(src) and not os.path.lexists(dst):
-                os.replace(src, dst)
-            os.makedirs(dst, mode=0o700, exist_ok=True)
-            if old:
-                write_private(os.path.join(dst, ".credentials.json"), old)
-            elif os.path.exists(os.path.join(dst, ".credentials.json")):
-                os.remove(os.path.join(dst, ".credentials.json"))
-            _set_identity(os.path.join(dst, ".claude.json"), p["old_id"])
-        if not swapped:   # replaced in one step, so a running claude never reads half a login
-            os.makedirs(MAIN_DIR, exist_ok=True)
-            write_private(os.path.join(MAIN_DIR, ".credentials.json"), p["new"])
-        _set_identity(MAIN_JSON, p["new_id"])
-        if main:
-            accs[main]["main"] = False
+    active = next((n for n, a in accs.items() if a.get("main")), None)
+    if name in accs and active != name:   # (else it was done, up to forgetting it)
+        src, dst = os.path.join(PROFILES, name), os.path.join(PROFILES, main) if main else None
+        here = read_credentials(MAIN_DIR)
+        files = [c for c in (here, read_credentials(src), read_credentials(dst) if dst else None) if c]
+
+        def latest(login):
+            """The login as it is now: the last renewed of the files that hold it, else the note's."""
+            return max((c for c in files if _same_login(c, login)), default=login,
+                       key=lambda c: (c.get("claudeAiOauth") or {}).get("expiresAt") or 0)
+        new, old = latest(p["new"]), latest(p["old"]) if p["old"] else None
+        moved_on = active != main or (here and not _same_login(here, new) and not _same_login(here, old))
+        if moved_on:   # something else switched since (an older vesha, a /login): only see that neither login is gone
+            for n, login in ((name, new), (main, old)):
+                if n in accs and login and not any(_same_login(c, login) for c in files):
+                    os.makedirs(os.path.join(PROFILES, n), mode=0o700, exist_ok=True)
+                    write_private(os.path.join(PROFILES, n, ".credentials.json"), login)
         else:
-            shutil.rmtree(src, ignore_errors=True)
-        accs[name]["main"] = True
-        st["default"] = name
-        st["switched_at"] = time.time()   # the live feed ignores the old login's numbers after this
-        save(st)
+            if main:
+                # the target's profile folder becomes the old account's profile
+                if os.path.isdir(src) and not os.path.lexists(dst):
+                    os.replace(src, dst)
+                os.makedirs(dst, mode=0o700, exist_ok=True)
+                if old:
+                    write_private(os.path.join(dst, ".credentials.json"), old)
+                elif os.path.exists(os.path.join(dst, ".credentials.json")):
+                    os.remove(os.path.join(dst, ".credentials.json"))
+                _set_identity(os.path.join(dst, ".claude.json"), p["old_id"])
+            if not _same_login(here, new):   # replaced in one step, so a running claude never reads half a login
+                os.makedirs(MAIN_DIR, exist_ok=True)
+                write_private(os.path.join(MAIN_DIR, ".credentials.json"), new)
+            _set_identity(MAIN_JSON, p["new_id"])
+            if main:
+                accs[main]["main"] = False
+            else:
+                shutil.rmtree(src, ignore_errors=True)
+            accs[name]["main"] = True
+            st["default"] = name
+            st["switched_at"] = time.time()   # the live feed ignores the old login's numbers after this
+            save(st)
     os.remove(_swap_file())
 
 
@@ -503,11 +549,10 @@ def activate(st, name, force=False):
         return None
     # a claude that was renewing the old token as we swapped would have
     # written it over the new login: put things right if so
-    new_token = (new_cred.get("claudeAiOauth") or {}).get("refreshToken")
     time.sleep(0.8)
-    now = _refresh_token(main_cred)
-    if now and now != new_token:   # ~/.claude now holds the old account, renewed: that's the copy to keep
-        write_private(os.path.join(dst, ".credentials.json"), read_credentials(MAIN_DIR))
+    now = read_credentials(MAIN_DIR)
+    if now and not _same_login(now, new_cred):   # ~/.claude now holds the old account, renewed: that's the copy to keep
+        write_private(os.path.join(dst, ".credentials.json"), now)
         write_private(main_cred, new_cred)
     return main
 
@@ -858,8 +903,10 @@ def _save_cache(c):
 def _refresh(d, cred):
     """Renews an expired access token, writing the new tokens back to the
     profile's only copy. Skipped while Claude is running on the profile:
-    Claude refreshes it itself, and two refreshes would race."""
-    oauth = cred.get("claudeAiOauth") or {}
+    Claude refreshes it itself, and two refreshes would race. The answer goes
+    to where the login is by then: a switch may have moved it."""
+    oauth = dict(cred.get("claudeAiOauth") or {})
+    asked = cred
     if not oauth.get("refreshToken"):
         raise VeshaError("signed out: sign in again")
     if running_profiles().get(os.path.realpath(d)):
@@ -880,8 +927,12 @@ def _refresh(d, cred):
     if data.get("refresh_token"):
         oauth["refreshToken"] = data["refresh_token"]
     oauth["expiresAt"] = int((time.time() + data.get("expires_in", 3600)) * 1000)
-    cred["claudeAiOauth"] = oauth
-    write_private(os.path.join(d, ".credentials.json"), cred)
+    with changing():
+        for x in [d, MAIN_DIR] + ([os.path.join(PROFILES, n) for n in os.listdir(PROFILES)] if os.path.isdir(PROFILES) else []):
+            now = read_credentials(x)
+            if now and (now.get("claudeAiOauth") or {}).get("refreshToken") == asked["claudeAiOauth"]["refreshToken"]:
+                write_private(os.path.join(x, ".credentials.json"), {**now, "claudeAiOauth": oauth})
+                break   # (nowhere: it was removed or signed in again meanwhile)
     return oauth["accessToken"]
 
 

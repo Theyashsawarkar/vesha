@@ -19,10 +19,17 @@ after: a switch in between and another account's only login was overwritten or d
   someone else's, and the only one there is, vesha stops and names it.
 - A switch is written down first, whole, with both logins (`swap.json`, readable only by you). Whatever cuts it off, the
   next vesha finishes it from there and deletes the note.
+- The files are the truth, the note only helps: Claude renews logins meanwhile. A login is taken from the note only when
+  no file holds it any more. It's recognised by the day it ends, which a renewal leaves alone, not by its token.
+- When something else has switched since (an older vesha, a `/login`), the note is not carried out; vesha only sees that
+  neither login is gone.
+- vesha renews a token without the lock (the answer can take 15 s) and writes it, under the lock, to where the login is by
+  then.
 
 ## Consequences
 
 - A command may wait a second for another one to finish.
 - For as long as a switch takes, both logins are also in `swap.json`.
-- What isn't covered: Claude renewing a login itself in the moment between a cut-off switch and the next vesha.
+- A full disk can keep a switch unfinished. Reading, and starting `claude`, go on; switching waits for room.
+- What isn't covered: an older vesha (before 0.8.0) switching at the same second as this one: it knows no lock.
 - The tests cut switching, renewing and removing off before each change on disk (`NothingLost`).

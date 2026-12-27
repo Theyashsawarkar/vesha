@@ -1246,7 +1246,12 @@ class App:
         except OSError:
             changed = 0
         if changed != self.state_at and self.mode == "NORMAL" and not self.signin:
+            before = {"accounts": self.names(), "folders": self.folders()}
             self.state_at, self.st = changed, core.load()
+            for tab, rows in (("accounts", self.names()), ("folders", self.folders())):
+                # the cursor stays on what it was on: Enter must not hit another account that slid under it
+                on = before[tab][self.sel[tab]] if self.sel[tab] < len(before[tab]) else None
+                self.sel[tab] = rows.index(on) if on in rows else max(0, min(self.sel[tab], len(rows) - 1))
         self.problems = core.login_problems(self.st)
         self.logins = {n: core.login_state(self.st, n) for n in self.st["accounts"]}
         self.running = core.running_profiles()

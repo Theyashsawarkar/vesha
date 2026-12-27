@@ -1,4 +1,6 @@
 """vesha's decisions, without the network or real accounts."""
+import contextlib
+import json
 import os
 import shutil
 import subprocess
@@ -705,9 +707,24 @@ class NothingLost(unittest.TestCase):
 
     def login(self, d, who, more=None, rt=None):
         os.makedirs(d, exist_ok=True)
-        core.write_private(os.path.join(d, ".credentials.json"), {"claudeAiOauth": {"refreshToken": rt or f"rt-{who}"}, **(more or {})})
+        core.write_private(os.path.join(d, ".credentials.json"),
+                           {"claudeAiOauth": {"refreshToken": rt or f"rt-{who}", "expiresAt": 1,
+                                              "refreshTokenExpiresAt": self.ends(rt or who)},
+                            **(more or {})})
         core.write_private(self.main_json if d == self.main else os.path.join(d, ".claude.json"),
                            {"oauthAccount": {"emailAddress": f"{who}@example.com", "organizationName": who.upper()}})
+
+    @staticmethod
+    def ends(login):   # each login ends at its own time, far off
+        return 4102444800000 + sum(map(ord, login))
+
+    def renew(self, d):
+        """Claude renews the login it finds there: other tokens, the same end."""
+        c = core.read_credentials(d)
+        if c:
+            o = c["claudeAiOauth"]
+            o.update(refreshToken=o["refreshToken"] + "+", expiresAt=o["expiresAt"] + 1)
+            core.write_private(os.path.join(d, ".credentials.json"), c)
 
     def staged(self, who):
         d = core.staging_dir(who)
@@ -727,41 +744,197 @@ class NothingLost(unittest.TestCase):
             self.assertIn(who["email"], ("", f"{n}@example.com"))
         self.assertFalse(os.path.exists(core._swap_file()))
 
-    def cut_everywhere(self, act, check):
+    @contextlib.contextmanager
+    def cutting(self, nth):
+        """Raises Cut before the nth change on disk made inside."""
+        left = [nth]
+
+        def cut(fn):
+            def step(*a, **kw):
+                if str(a[0]).startswith(self.root) and not str(a[0]).endswith(".lock"):
+                    if left[0] == 0:
+                        raise Cut()
+                    left[0] -= 1
+                return fn(*a, **kw)
+            return step
+        with mock.patch.object(os, "replace", cut(os.replace)), mock.patch.object(os, "remove", cut(os.remove)), \
+                mock.patch.object(os, "open", cut(os.open)), mock.patch.object(shutil, "rmtree", cut(shutil.rmtree)):
+            yield
+
+    def cut_everywhere(self, act, check, meanwhile=lambda: None, sane=True):
         """Runs `act` again and again, cut off before its 1st, 2nd, … change on disk, each time from the same start."""
         keep = tempfile.mkdtemp()
         shutil.copytree(self.root, os.path.join(keep, "r"))
-        real = {"replace": os.replace, "remove": os.remove, "rmtree": shutil.rmtree, "open": os.open}
         for nth in range(200):
-            real["rmtree"](self.root)
+            shutil.rmtree(self.root)
             shutil.copytree(os.path.join(keep, "r"), self.root)
-            left = [nth]
-
-            def cut(fn, left=left):
-                def step(*a, **kw):
-                    if str(a[0]).startswith(self.root) and not str(a[0]).endswith(".lock"):
-                        if left[0] == 0:
-                            raise Cut()
-                        left[0] -= 1
-                    return fn(*a, **kw)
-                return step
-            with mock.patch.object(os, "replace", cut(real["replace"])), mock.patch.object(os, "remove", cut(real["remove"])), \
-                    mock.patch.object(os, "open", cut(real["open"])), mock.patch.object(shutil, "rmtree", cut(real["rmtree"])):
-                try:
+            try:
+                with self.cutting(nth):
                     act()
-                except Cut:
-                    pass
-                else:
-                    self.assertGreater(nth, 3)
-                    return
+            except Cut:
+                pass
+            else:
+                self.assertGreater(nth, 3)
+                return
+            meanwhile()
             with self.subTest(cut_before_change=nth):
-                self.sane()
+                if sane:
+                    self.sane()
                 check()
         self.fail("never came to an end")
 
     def test_a_switch_cut_off_anywhere(self):
         self.cut_everywhere(lambda: core.activate(core.load(), "b"),
                             lambda: self.assertEqual(self.where(), {"a": "rt-a", "b": "rt-b"}))
+
+    def test_a_switch_cut_off_and_claude_renews_before_the_next_vesha(self):
+        def check():
+            self.assertEqual({n: rt.rstrip("+") for n, rt in self.where().items()}, {"a": "rt-a", "b": "rt-b"})
+            self.assertEqual(sum(rt.count("+") for rt in self.where().values()), 1)   # the renewed one, not the used-up one
+
+        def after_cut():
+            self.renew(self.main)
+        self.cut_everywhere(lambda: core.activate(core.load(), "b"), check, after_cut)
+
+    def test_a_repair_cut_off_too(self):
+        def twice():
+            for nth in range(40):   # the next vesha is cut off as well, a little further each time
+                with contextlib.suppress(Cut), self.cutting(nth):
+                    core.load()
+                self.renew(self.main)
+        self.cut_everywhere(lambda: core.activate(core.load(), "b"),
+                            lambda: self.assertEqual({n: rt.rstrip("+") for n, rt in self.where().items()},
+                                                     {"a": "rt-a", "b": "rt-b"}), twice)
+
+    def test_an_older_vesha_switched_since(self):
+        def older():   # it knows no note: c moves in, whatever was in ~/.claude goes to the account it thinks is active
+            if os.path.exists(core._swap_file()) and core._refresh_token(os.path.join(self.main, ".credentials.json")) == "rt-a":
+                with open(core.STATE) as f:
+                    st = json.load(f)
+                if st["accounts"]["a"]["main"] and not os.path.exists(os.path.join(self.prof, "a")):
+                    os.makedirs(os.path.join(self.prof, "a"))
+                    shutil.copy(os.path.join(self.main, ".credentials.json"), os.path.join(self.prof, "a"))
+                    shutil.copy(self.main_json, os.path.join(self.prof, "a"))
+                    self.login(self.main, "c")
+                    st["accounts"]["a"]["main"] = False
+                    st["accounts"]["c"] = {"main": True, "email": "c@example.com", "org": "C"}
+                    core.write_private(core.STATE, st)
+                    self.older += 1
+        self.older = 0
+
+        def check():
+            got = self.where()
+            self.assertEqual(got, {"a": "rt-a", "b": "rt-b", **({"c": "rt-c"} if "c" in got else {})})
+            self.assertEqual(sum(bool(a["main"]) for a in core.load()["accounts"].values()), 1)
+        self.cut_everywhere(lambda: core.activate(core.load(), "b"), check, older, sane=False)
+        self.assertGreater(self.older, 0)
+
+    def test_a_note_that_makes_no_sense_is_set_aside(self):
+        for bad in ("[]", "{}", "{", json.dumps({"name": "b", "main": "../../x", "old": None,
+                                                 "new": {"claudeAiOauth": {"refreshToken": "x"}}, "old_id": None, "new_id": None})):
+            with open(core._swap_file(), "w") as f:
+                f.write(bad)
+            self.assertEqual(self.where(), {"a": "rt-a", "b": "rt-b"})
+            self.assertFalse(os.path.exists(core._swap_file()))
+
+    def test_a_full_disk_does_not_keep_claude_from_starting(self):
+        with contextlib.suppress(Cut), self.cutting(6):
+            core.activate(core.load(), "b")
+        self.assertTrue(os.path.exists(core._swap_file()))
+        with mock.patch.object(core, "_finish_swap", side_effect=OSError(28, "No space left on device")):
+            self.assertEqual(core.resolve(core.load())[0], "a")
+
+    def test_vesha_renews_while_a_switch_moves_the_login(self):
+        import io
+        for who in "ab":
+            with self.subTest(renewing=who):
+                self.tearDown()
+                self.setUp()
+                d = self.main if who == "a" else os.path.join(self.prof, "b")
+
+                def answer(*_a, who=who, **_kw):
+                    core.activate(core.load(), "b")
+                    return io.BytesIO(json.dumps({"access_token": "at", "refresh_token": f"rt-{who}+", "expires_in": 60}).encode())
+                with mock.patch("urllib.request.urlopen", answer):
+                    core._refresh(d, core.read_credentials(d))
+                self.assertEqual(self.where(), {"a": "rt-a", "b": "rt-b", who: f"rt-{who}+"})
+
+    def test_reading_waits_for_the_note_not_for_the_lock(self):
+        held, go = threading.Event(), threading.Event()
+
+        def switch():
+            with core.changing():
+                open(core._swap_file(), "w").close()
+                held.set()
+                go.wait(5)
+                os.remove(core._swap_file())
+                held.clear()
+                go.clear()
+                go.wait(5)   # the note is gone, the lock is kept: as while activate looks once more
+        t = threading.Thread(target=switch)
+        t.start()
+        held.wait(5)
+        reader = threading.Thread(target=core.load)
+        reader.start()
+        reader.join(0.1)
+        self.assertTrue(reader.is_alive())
+        go.set()
+        reader.join(2)
+        self.assertFalse(reader.is_alive())
+        self.assertTrue(t.is_alive())
+        go.set()
+        t.join(5)
+
+    def test_the_cursor_stays_on_its_account_when_another_goes(self):
+        from vesha import tui
+        for who in "cd":
+            self.login(os.path.join(self.prof, who), who)
+        st = core.load()
+        st["accounts"].update({n: {"main": False, "email": f"{n}@example.com", "org": n.upper()} for n in "cd"})
+        core.save(st)
+        app = tui.App.__new__(tui.App)
+        app.__dict__.update(st=core.load(), looked=0, state_at=0, mode="NORMAL", signin=None,
+                            sel={"accounts": 0, "folders": 0})
+        app.look()
+        for on, goes, then in (("c", "b", "c"), ("d", "d", "c")):
+            app.sel["accounts"] = app.names().index(on)
+            core.remove(core.load(), goes)
+            app.looked = 0
+            app.look()
+            self.assertEqual(app.names()[app.sel["accounts"]], then)
+
+    def test_it_says_what_helps_when_two_logins_sit_in_the_wrong_place(self):
+        shutil.rmtree(os.path.join(self.prof, "b"))
+        self.login(os.path.join(self.prof, "b"), "c")
+        st = core.load()
+        st["accounts"]["c"] = {"main": False, "email": "c@example.com", "org": "C"}
+        core.save(st)
+        with self.assertRaisesRegex(core.VeshaError, "vesha login c"):
+            core.remove(core.load(), "b")
+
+    def test_two_threads_take_turns(self):
+        other = threading.Thread(target=lambda: core.activate(core.load(), "b"))
+        with core.changing():
+            other.start()
+            other.join(0.3)
+            self.assertTrue(other.is_alive())
+            self.assertEqual(self.where(), {"a": "rt-a", "b": "rt-b"})
+            self.assertEqual(core.load()["default"], "a")
+        other.join(5)
+        self.assertEqual(core.load()["default"], "b")
+        self.sane()
+
+    def test_a_renamed_organisation_can_be_renewed(self):
+        for d, name in ((self.main_json, "A"), (self.main_json, "New")):   # before and after Claude learned of it
+            core.write_private(d, {"oauthAccount": {"emailAddress": "a@example.com", "organizationName": name, "organizationUuid": "u"}})
+            s = self.staged("a")
+            core.write_private(os.path.join(s, ".claude.json"),
+                               {"oauthAccount": {"emailAddress": "a@example.com", "organizationName": "New", "organizationUuid": "u"}})
+            core.install_login(core.load(), "a", s)
+            self.assertEqual(core.load()["accounts"]["a"]["org"], "New")
+            st = core.load()
+            st["accounts"]["a"]["org"] = "A"
+            core.save(st)
 
     def test_a_renewal_cut_off_anywhere(self):
         self.cut_everywhere(lambda: core.install_login(core.load(), "a", self.staged("a")),
