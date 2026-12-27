@@ -50,9 +50,13 @@ COMMANDS = {
                 description="Opens Claude Code's sign-in in your browser for a fresh profile, with the email filled in "
                             "when you give one: enter the code Anthropic emails you there, and the account is added. In "
                             "the switcher, a does the same without leaving it. `--current` adds the account "
-                            "Claude Code is already signed in to, in place. `vesha login <name>` signs an existing account "
-                            "in again after its login expired.",
-                examples=["vesha add work2 you@company.com", "vesha add personal --current", "vesha login personal"]),
+                            "Claude Code is already signed in to, in place. `vesha login` signs in again every account whose "
+                            "login ends within a week (or is signed out), one browser tab each; `vesha login <name>` "
+                            "just that one. The new login replaces the old only once it's the same account, so a "
+                            "cancelled sign-in or the wrong account picked keeps the old one; running sessions use the "
+                            "new login from their next message. In the switcher, A does it for the selected account.",
+                examples=["vesha add work2 you@company.com", "vesha add personal --current", "vesha login",
+                          "vesha login personal"]),
     "repair": dict(group="Accounts", aliases=["fix"], args="[-y]",
                    summary="Fix profiles whose login another tool replaced (claude-swap, a /login)",
                    description="When ~/.claude ends up holding another account's login (claude-swap switched it, or a "
@@ -61,8 +65,13 @@ COMMANDS = {
                                "the duplicate profile to vesha's trash folder, and tells you which account to sign in again. "
                                "It shows the plan and asks first. `vesha doctor` says when it's needed.",
                    examples=["vesha repair", "vesha login personal"]),
-    "remove": dict(group="Accounts", aliases=["rm"], args="<account> [-y]",
-                   summary="Forget an account (and delete its profile)", examples=["vesha rm client-x"]),
+    "remove": dict(group="Accounts", aliases=["rm"], args="<account> [-y] [--force]",
+                   summary="Forget an account (and delete its profile)",
+                   description="Says what will happen, then asks. Removing the account in ~/.claude moves the next "
+                               "account that isn't paused in first (running sessions carry on as it); with none, "
+                               "~/.claude is signed out. --force moves it in even while a claude session runs inside "
+                               "that account's own profile (it loses its login).",
+                   examples=["vesha rm client-x"]),
     "rename": dict(group="Accounts", aliases=["mv"], args="<old> <new>",
                    summary="Give an account a new name", examples=["vesha rename acme-inc work"]),
     "import": dict(group="Accounts", aliases=[], args="cswap",
@@ -267,12 +276,16 @@ def cmd_list(ctx):
         live = running.get(os.path.realpath(core.profile_dir(st, n)), 0)
         if live:
             tags.append(c(f"{live} running", "green"))
+        state, left = core.login_state(st, n)
+        if state != "ok":
+            tags.append(c("signed out", "red") if state == "signed_out" else c(f"login ends in {core.days_left(left)}", "yellow"))
         u = use.get(n)
         err = c(str(u), "yellow") if isinstance(u, VeshaError) else ""
         rows.append([c(n, "text", bold=True), c(a.get("email") or "–", "sub"), c(a.get("plan") or "–", "lavender"),
                      err or usage_cell(u, "five_hour"), "" if err else usage_cell(u, "seven_day"), "  ".join(tags)])
     ui.table(rows, ["Account", "Email", "Plan", "5 hours", "Week", ""], title="Accounts")
     ui.out(f"{c('New claude here →', 'dim')} {c(here, 'peach', bold=True)} {c('(' + why + ')', 'dim')}")
+    login_reminder(st)
     return 0
 
 
@@ -461,6 +474,8 @@ def cmd_pause(ctx, on):
 # ===================================================================== accounts
 def cmd_add(ctx):
     st = core.load()
+    if not ctx.args and "--login" in ctx.flags:
+        return relogin_due(st)
     if not ctx.args:
         raise VeshaError("name it: vesha add <name>   (vesha add <name> --current for the account already signed in)")
     name = core.check_name(ctx.args[0])
@@ -490,27 +505,66 @@ def cmd_add(ctx):
 
 
 def relogin(st, name):
-    d = core.profile_dir(st, name)
+    """Signs an account in again: Claude Code's sign-in runs in an empty
+    staging folder, and the new login replaces the old one only once it's
+    the same account (core.install_login). Cancelled or the wrong account
+    picked: the old login stays as it was."""
     a = st["accounts"][name]
+    state, left = core.login_state(st, name)
     ui.header(f"Signing {name} in again")
-    if a.get("email"):
-        ui.note(f"sign in as {c(a['email'], 'text', bold=True)}" + (f" ({a['org']})" if a.get("org") else ""))
-    env = dict(os.environ)
-    if d != core.MAIN_DIR:
-        core.link_shared(d, core.config()["share_history"])
-        env["CLAUDE_CONFIG_DIR"] = d
-    subprocess.run([core.real_claude(), "auth", "login", "--claudeai"] + (["--email", a["email"]] if a.get("email") else []), env=env)
-    who = core.identity(d)
-    if not who["signed_in"]:
-        raise VeshaError("still not signed in")
-    for other, o in st["accounts"].items():
-        if other != name and (o.get("email"), o.get("org")) == (who["email"], who["org"]):
-            raise VeshaError(f"that's {other}'s account ({who['email']}): run vesha login {name} again and pick "
-                             f"{a.get('email') or 'the other account'} in the browser")
-    st["accounts"][name].update(email=who["email"], org=who["org"], plan=who["plan"])
-    core.save(st)
-    ui.ok(f"{c(name, 'peach', bold=True)} is signed in {c('(' + who['email'] + ')', 'dim')}")
+    why = {"signed_out": "it's signed out", "expiring": f"its login ends in {core.days_left(left)}"}.get(
+        state, f"its login is good for {core.days_left(left)}")
+    ui.note(why + (f": sign in as {c(a['email'], 'text', bold=True)}" + (f" ({a['org']})" if a.get("org") else "")
+                   if a.get("email") else "") + " in the browser tab that opens")
+    staged = core.staging_dir(name)
+    env = dict(os.environ, CLAUDE_CONFIG_DIR=staged)
+    try:
+        subprocess.run([core.real_claude(), "auth", "login", "--claudeai"] + (["--email", a["email"]] if a.get("email") else []),
+                       env=env)
+    except KeyboardInterrupt:
+        shutil.rmtree(staged, ignore_errors=True)
+        raise VeshaError(f"cancelled: {name}'s old login is kept") from None
+    who = core.install_login(st, name, staged)
+    _, left = core.login_state(st, name)
+    ui.ok(f"{c(name, 'peach', bold=True)} is signed in {c('(' + who['email'] + ')', 'dim')}"
+          + (c(f"   good for {core.days_left(left)}", "dim") if left else ""))
     return 0
+
+
+def relogin_due(st):
+    """`vesha login` with no name: signs in again every account that's signed
+    out or whose login ends within core.EXPIRING_DAYS, most urgent first."""
+    due = core.needs_login(st)
+    if not due:
+        soonest = min((core.login_state(st, n)[1] for n in st["accounts"] if core.login_state(st, n)[1]), default=None)
+        ui.ok("every login is fine" + (f": the soonest ends in {core.days_left(soonest)}" if soonest else ""))
+        return 0
+    ui.header("Logins to renew")
+    for n, state, left in due:
+        ui.out(f"  {c('•', 'peach')} {c(n, 'text', bold=True)}  "
+               + (c("signed out", "red") if state == "signed_out" else c(f"ends in {core.days_left(left)}", "yellow")))
+    ui.out()
+    failed = 0
+    for i, (n, _, _) in enumerate(due):
+        if i:
+            ui.out()
+        try:
+            relogin(st, n)
+        except VeshaError as e:
+            ui.err(f"{n}: {e}")
+            failed += 1
+        st = core.load()
+    return 1 if failed else 0
+
+
+def login_reminder(st):
+    """One line under list/usage when a login needs signing in again."""
+    due = core.needs_login(st)
+    if not due:
+        return
+    parts = [f"{n} {'is signed out' if state == 'signed_out' else 'ends in ' + core.days_left(left)}" for n, state, left in due]
+    ui.warn("login " + ", ".join(parts) + f": {c('vesha login', 'peach', bold=True)} signs "
+            + ("it" if len(due) == 1 else "them") + " in again")
 
 
 def cmd_repair(ctx):
@@ -542,14 +596,20 @@ def cmd_remove(ctx):
         raise VeshaError("which account?")
     st = core.load()
     name = ctx.args[0]
-    a = need(st, name)
-    where = core.profile_dir(st, name).replace(core.HOME, "~")
-    what = "forget it (its login stays in ~/.claude)" if a.get("main") else f"delete its profile ({where})"
-    if not ui.confirm(f"Remove {name}? This will {what}.", default=False, assume=True if ctx.yes else None):
+    main = need(st, name).get("main")
+    succ, what = core.remove_plan(st, name)
+    ui.warn(f"removing {name}" + (" (the account in ~/.claude)" if main else "") + ":")
+    for line in what:
+        ui.out(f"  {c('•', 'peach')} {line}")
+    if not ui.confirm(f"Remove {name}?", default=False, assume=True if ctx.yes else None):
         ui.warn("nothing changed")
         return 1
-    core.remove(st, name)
-    ui.ok(f"removed {c(name, 'text', bold=True)}" + (c(f"   {st['default']} is active now", "dim") if st["default"] else ""))
+    core.remove(st, name, force="--force" in ctx.flags)
+    notify_bar()
+    if main and not succ:
+        ui.ok(f"removed {c(name, 'text', bold=True)}" + c("   ~/.claude is signed out: vesha switch <account> signs one in", "dim"))
+    else:
+        ui.ok(f"removed {c(name, 'text', bold=True)}" + (c(f"   {st['default']} is active now", "dim") if st["default"] else ""))
     return 0
 
 
@@ -802,10 +862,11 @@ def cmd_doctor(ctx):
         issues = list(logins.get(n, []))
         if issues:
             issues.append(f"fix: {c('vesha repair', 'peach', bold=True)}")
-        if not who["signed_in"]:
+        state, left = core.login_state(st, n)
+        if state == "signed_out":
             issues.append(f"signed out: vesha login {n}")
-        if who["login_expires"] and who["login_expires"] < time.time() + 7 * 86400:
-            issues.append(f"its login expires soon: vesha login {n}")
+        elif state == "expiring":
+            issues.append(f"its login ends in {core.days_left(left)}: vesha login (signs in every one that's due)")
         if not a.get("main") and os.path.isdir(d):   # a profile is made when the account signs in
             for item in core.SHARED[:2]:
                 src = os.path.join(core.MAIN_DIR, item)

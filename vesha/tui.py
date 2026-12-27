@@ -39,6 +39,7 @@ from .keys import GROUPS, Bind, Keymap, Machine, annotations, fuzzy, help_rows, 
 # keybind: Vesha/switcher:normal | r | Refresh usage now
 # keybind: Vesha/switcher:normal | p | Toggle pause (out of automatic switching)
 # keybind: Vesha/switcher:normal | m | Map this folder to the account
+# keybind: Vesha/switcher:normal | A | Refresh the account's login (sign in again)
 # keybind: Vesha/switcher:normal | c w | Rename the account
 # keybind: Vesha/switcher:normal | d d | Remove the account, or the folder rule (asks)
 # keybind: Vesha/switcher:normal | y y | Copy the account's email
@@ -139,6 +140,7 @@ BINDS = [
     B("p", "pause", "Toggle pause (out of automatic switching)", ACC),
     B("m", "map", "Map this folder to the account", ACC),
     B("a", "add", hidden=True),
+    B("A", "relogin", "Refresh the account's login (sign in again)", ACC),
     B("cw", "rename", "Rename the account", ACC),
     B("R", "rename", hidden=True, when=ACC),
     B("dd", "remove", "Remove the account, or the folder rule (asks)"),
@@ -261,13 +263,18 @@ class App:
         self.help = False
         self.signin = None   # a core.SignIn while an account signs in
         self.code_buf = ""
-        self.problems, self.running = {}, {}
+        self.problems, self.running, self.logins = {}, {}, {}
         self.frame = 0
         self.cwd = os.getcwd()
         self.after = None   # an action to run after leaving curses
         self.lock = threading.Lock()
         self.init_colors()
         self.refresh_usage(fresh=False)
+        due = core.needs_login(self.st)
+        if due:
+            n, state, left = due[0]
+            self.toast(f"{n} {'is signed out' if state == 'signed_out' else 'login ends in ' + core.days_left(left)}"
+                       + (f" (+{len(due) - 1} more)" if len(due) > 1 else "") + ": select it and press A to sign in again", "warn")
 
     # ---------------------------------------------------------------- data
     def names(self):
@@ -417,6 +424,7 @@ class App:
             self.scr.refresh()
             return
         self.problems = core.login_problems(self.st)
+        self.logins = {n: core.login_state(self.st, n) for n in self.st["accounts"]}
         self.running = core.running_profiles()
         self.draw_tabs(w)
         top, bottom = 3, h - 2   # panes between the tab strip and the status line
@@ -511,7 +519,8 @@ class App:
             hit = self.filter and self.filter.lower() in f"{n} {acc.get('email', '')}".lower()
             self.put(ry, cx["i"], str(i + 1) if i < 9 else " ", self.a("yellow" if not sel else "yellow", True, sel))
             # ● active · → where automatic switching goes next · ‖ paused
-            mark, mcol = ("!", "red") if self.problems.get(n) else ("●", "peach") if n == self.st["default"] else \
+            mark, mcol = ("!", "red") if self.problems.get(n) or self.logins.get(n, ("ok",))[0] == "signed_out" else \
+                ("!", "yellow") if self.logins.get(n, ("ok",))[0] == "expiring" else ("●", "peach") if n == self.st["default"] else \
                 ("→", "green") if nxt and nxt[0] == n else ("‖", "dim") if acc.get("paused") else (" ", "dim")
             self.put(ry, cx["name"] - 3, mark, self.a(mcol, True, sel))
             self.put(ry, cx["name"], n[: name_w - 1], self.a("yellow" if hit else "text", sel or n == self.st["default"], sel))
@@ -609,12 +618,12 @@ class App:
                 self.put(cy, lx, str(u) if u is not None else "checking…", self.a("yellow" if u is not None else "faint"))
                 cy += 1
         d = core.profile_dir(self.st, n)
-        who = core.identity(d)
-        exp = who["login_expires"]
-        login = ("✓ signed in" + (f" · good for {int((exp - time.time()) / 86400)} more days" if exp else "")) \
-            if who["signed_in"] else f"✗ signed out: vesha login {n}"
+        state, left = self.logins.get(n) or core.login_state(self.st, n)
+        login = "✗ signed out: A signs it in" if state == "signed_out" else \
+            f"! ends in {core.days_left(left)}: A signs in again" if state == "expiring" else \
+            "✓ signed in" + (f" · good for {core.days_left(left)}" if left else "")
         folders = [f.replace(core.HOME, "~", 1) for f, m in self.folders() if m == n]
-        facts = [("login", login, "green" if who["signed_in"] else "red"),
+        facts = [("login", login, {"signed_out": "red", "expiring": "yellow"}.get(state, "green")),
                  ("profile", d.replace(core.HOME, "~") + ("  (Claude Code's own)" if d == core.MAIN_DIR else ""), "sub"),
                  ("folders", ", ".join(folders) or "none: follows the active account", "sky" if folders else "dim")]
         if cy + 5 < y + h - 1:
@@ -628,6 +637,8 @@ class App:
         what = [("Enter", "switch to it" if n != self.st["default"] else "(already active)"), ("o", "run claude as it, here"),
                 ("p", "resume" if acc.get("paused") else "pause (no auto-switching to it)"), ("m", "this folder always uses it"),
                 ("cw", "rename"), ("dd", "remove")]
+        relog = ("A", "sign in again (renews the login)")
+        what.insert(0 if state != "ok" else len(what) - 2, relog)   # first when it's what this account needs
         if self.problems.get(n):
             what.insert(0, ("", "fix: quit and run vesha repair"))
         if cy + len(what) + 2 < y + h - 1:
@@ -641,10 +652,10 @@ class App:
 
     def draw_signin(self, y, x, h, w):
         si = self.signin
-        self.box(y, x, h, w, [("sign in", "rose"), (f" · {si.name}", "dim")])
+        self.box(y, x, h, w, [("sign in again" if si.again else "sign in", "rose"), (f" · {si.name}", "dim")])
         lx, iw = x + 2, w - 4
         cy = y + 1
-        cx = self.put(cy, lx, "Sign in", self.a("rose", True))
+        cx = self.put(cy, lx, "Sign in again" if si.again else "Sign in", self.a("rose", True))
         self.put(cy, cx + 2, si.name, self.a("text", True))
         cy += 1
         cy = self.wrap(cy + 0, lx, iw, (f"as {si.email}, " if si.email else "") + "on Anthropic's sign-in page in your browser",
@@ -655,7 +666,8 @@ class App:
         steps = [(bool(si.url), "a tab opened in your browser" + (" (email filled in)" if si.email else "")),
                  (si.code_sent, "there, enter your email and the code Anthropic emails you"),
                  (si.code_sent, "if the page then shows a code, paste it below and press Enter"),
-                 (si.done, "vesha adds the account")]
+                 (si.done, "vesha swaps in the new login (only if it's the same account: else the old one stays)"
+                  if si.again else "vesha adds the account")]
         current = next((i for i, (ok, _) in enumerate(steps) if not ok), len(steps))
         for i, (ok, text) in enumerate(steps):
             mark, color = ("✓", "green") if ok else (spin, "peach") if i == current else ("·", "faint")
@@ -876,14 +888,24 @@ class App:
         n = self.current()
         if not n:
             return
-        what = "forget it (the login stays in ~/.claude)" if self.st["accounts"][n].get("main") else "delete its profile and login"
+        try:
+            succ, what = core.remove_plan(self.st, n)
+        except core.VeshaError as e:
+            self.toast(str(e), "err")
+            return
+        main = self.st["accounts"][n].get("main")
 
         def do():
-            core.remove(self.st, n)
+            try:
+                core.remove(self.st, n)
+            except core.VeshaError as e:
+                self.st = core.load()
+                self.toast(str(e), "err")
+                return
             self.st = core.load()
             self.sel["accounts"] = max(0, min(self.sel["accounts"], len(self.names()) - 1))
-            self.toast(f"✓ removed {n}")
-        self.ask(f"Remove {n}? This will {what}.", do)
+            self.toast(f"✓ removed {n}" + (f": {succ} is active" if succ else ": ~/.claude is signed out" if main else ""))
+        self.ask(f"Remove {n}? " + "; ".join(what) + ".", do)
 
     def act_rename(self):
         n = self.current()
@@ -898,6 +920,17 @@ class App:
             except core.VeshaError as e:
                 self.toast(str(e), "err")
         self.prompt("RENAME", f"rename {n} to: ", n, done)
+
+    def act_relogin(self):
+        n = self.current()
+        if not n:
+            return
+        try:
+            self.signin = core.SignIn(self.st, n, self.st["accounts"][n].get("email") or "", again=True)
+        except (core.VeshaError, OSError) as e:
+            self.toast(str(e), "err")
+            return
+        self.code_buf, self.mode, self.signin_insert = "", "INSERT", True   # the code field takes a paste
 
     def act_add(self):
         def got_email(name, email):
@@ -965,8 +998,9 @@ class App:
     def act_cancel_signin(self):
         if self.signin:
             self.signin.cancel()
+            again, name = self.signin.again, self.signin.name
             self.signin, self.signin_insert, self.mode = None, False, "NORMAL"
-            self.toast("sign-in cancelled", "warn")
+            self.toast(f"sign-in cancelled: {name}'s old login is kept" if again else "sign-in cancelled", "warn")
 
     def signin_poll(self):
         si = self.signin
@@ -976,13 +1010,17 @@ class App:
         try:
             who = si.finish(self.st)
         except core.VeshaError as e:
-            self.toast(f"✗ {si.name} wasn't added: {e}", "err")
+            self.toast(f"✗ {si.name}: {e}" if si.again else f"✗ {si.name} wasn't added: {e}", "err")
             return
         self.st = core.load()
         self.focus = "accounts"
         if si.name in self.names():
             self.sel["accounts"] = self.names().index(si.name)
-        self.toast(f"✓ {si.name} signed in ({who['email']}, {who['plan']}): Enter makes it active")
+        if si.again:
+            _, left = core.login_state(self.st, si.name)
+            self.toast(f"✓ {si.name} is signed in again ({who['email']})" + (f": good for {core.days_left(left)}" if left else ""))
+        else:
+            self.toast(f"✓ {si.name} signed in ({who['email']}, {who['plan']}): Enter makes it active")
         self.refresh_usage(True)
 
     def ask(self, question, cb):
@@ -1138,6 +1176,8 @@ class App:
             self.act_map()
         elif verb == "add":
             self.act_add()
+        elif verb == "relogin" and acc:
+            self.act_relogin()
         elif verb == "rename" and acc:
             self.act_rename()
         elif verb == "remove":

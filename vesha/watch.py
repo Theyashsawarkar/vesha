@@ -141,10 +141,37 @@ def ttls(conf, near):
     return (60 if near else conf["usage_ttl"]), max(600, conf["usage_ttl"])
 
 
+LOGIN_NOTICE = ((86400, "1 day"), (3 * 86400, "3 days"))   # a notice when a login gets this close to its end
+
+
+def login_notices(st, warned, now=None):
+    """[(title, body)] for logins that just got within 3 days (and again
+    within 1 day) of their end, each said once: a login ends a fixed time
+    after its sign-in, and only signing in again (vesha login) renews it."""
+    now = now or time.time()
+    out = []
+    for n in st["accounts"]:
+        who = core.identity(core.profile_dir(st, n))
+        exp = who["login_expires"]
+        if not who["signed_in"] or not exp:
+            continue
+        bucket = next((label for secs, label in LOGIN_NOTICE if exp - now < secs), None)
+        key, said = f"{n}@login", ("login", (bucket or "", int(exp)))
+        if bucket and warned.get(key) != said:
+            out.append((f"Claude: {n}'s login ends in {core.days_left(exp - now)}",
+                        "Run vesha login to sign it in again (or A in the switcher); sessions keep working."))
+        if bucket:
+            warned[key] = said
+    return out
+
+
 def tick(warned, state):
     """One check; returns how long to wait before the next."""
     conf = core.config()
     st = core.load()
+    for title, body in login_notices(st, warned):
+        log(title.removeprefix("Claude: "))
+        notify(title, body)
     active = st["default"]
     if not active or len(st["accounts"]) < 2:
         return conf["check_every"]

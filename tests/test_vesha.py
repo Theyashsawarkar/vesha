@@ -512,6 +512,150 @@ class Activate(unittest.TestCase):
         self.assertEqual(self.read(os.path.join(self.prof, "a", ".credentials.json"))["claudeAiOauth"]["refreshToken"], "rt-a2")
 
 
+    def test_removing_the_account_in_main_moves_the_next_unpaused_one_in(self):
+        os.makedirs(os.path.join(self.prof, "c"))
+        self.write(os.path.join(self.prof, "c", ".credentials.json"), {"claudeAiOauth": {"refreshToken": "rt-c"}})
+        self.st["accounts"] = {"a": {"main": True}, "b": {"main": False, "paused": True}, "c": {"main": False}}
+        succ, what = core.remove_plan(self.st, "a")
+        self.assertEqual(succ, "c")   # b is paused: skipped
+        with mock.patch.object(core.time, "sleep", lambda s: None):
+            core.remove(self.st, "a")
+        self.assertEqual(self.read(os.path.join(self.main, ".credentials.json"))["claudeAiOauth"]["refreshToken"], "rt-c")
+        self.assertEqual(self.read(self.main_json)["projects"], {"keep": 1})
+        self.assertFalse(os.path.exists(os.path.join(self.prof, "a")))   # a's login is gone, not left in a profile
+        self.assertEqual(set(self.st["accounts"]), {"b", "c"})
+        self.assertTrue(self.st["accounts"]["c"]["main"])
+        self.assertEqual(self.st["default"], "c")
+
+    def test_removing_the_account_in_main_with_no_one_to_take_over_signs_main_out(self):
+        self.st["accounts"]["b"]["paused"] = True
+        succ, what = core.remove_plan(self.st, "a")
+        self.assertIsNone(succ)
+        self.assertIn("signed out", what[0])
+        with mock.patch.object(core.time, "sleep", lambda s: None):
+            core.remove(self.st, "a")
+        self.assertFalse(os.path.exists(os.path.join(self.main, ".credentials.json")))
+        self.assertNotIn("oauthAccount", self.read(self.main_json))
+        self.assertEqual(self.read(self.main_json)["projects"], {"keep": 1})   # the rest of ~/.claude.json stays
+        self.assertTrue(os.path.exists(os.path.join(self.prof, "b", ".credentials.json")))   # the paused one is untouched
+        self.assertEqual(list(self.st["accounts"]), ["b"])
+        self.assertIsNone(self.st["default"])
+        # nothing in ~/.claude, so a later switch just moves b in
+        with mock.patch.object(core.time, "sleep", lambda s: None):
+            core.activate(self.st, "b")
+        self.assertEqual(self.read(os.path.join(self.main, ".credentials.json"))["claudeAiOauth"]["refreshToken"], "rt-b")
+
+    def test_removing_the_account_in_main_refuses_while_its_successor_is_in_use(self):
+        busy = {os.path.realpath(os.path.join(self.prof, "b")): 1}
+        with mock.patch.object(core, "running_profiles", lambda: busy):
+            with self.assertRaises(core.VeshaError):
+                core.remove(self.st, "a")
+        self.assertIn("a", self.st["accounts"])   # nothing changed
+        self.assertEqual(self.read(os.path.join(self.main, ".credentials.json"))["claudeAiOauth"]["refreshToken"], "rt-a")
+
+    def test_removing_another_account_deletes_only_its_profile(self):
+        core.remove(self.st, "b")
+        self.assertFalse(os.path.exists(os.path.join(self.prof, "b")))
+        self.assertEqual(self.read(os.path.join(self.main, ".credentials.json"))["claudeAiOauth"]["refreshToken"], "rt-a")
+        self.assertEqual(self.st["default"], "a")
+
+
+class Relogin(unittest.TestCase):
+    """Signing in again: logins that are due, and a new login swapped in only when it's the same account."""
+
+    def setUp(self):
+        import json
+        self.json = json
+        self.root = tempfile.mkdtemp()
+        self.main = os.path.join(self.root, ".claude")
+        self.main_json = os.path.join(self.root, ".claude.json")
+        self.prof = os.path.join(self.root, "state", "profiles")
+        os.makedirs(self.main)
+        os.makedirs(os.path.join(self.prof, "b"))
+        day = 86400 * 1000
+        now = time.time() * 1000
+        self.write(os.path.join(self.main, ".credentials.json"),
+                   {"claudeAiOauth": {"refreshToken": "rt-a", "refreshTokenExpiresAt": now + 30 * day}})
+        self.write(self.main_json, {"oauthAccount": {"emailAddress": "a@example.com", "organizationName": "A"}, "projects": {"k": 1}})
+        self.write(os.path.join(self.prof, "b", ".credentials.json"),
+                   {"claudeAiOauth": {"refreshToken": "rt-b", "refreshTokenExpiresAt": now + 2 * day}})
+        self.write(os.path.join(self.prof, "b", ".claude.json"),
+                   {"oauthAccount": {"emailAddress": "b@example.com", "organizationName": "B"}})
+        self.st = {"default": "a", "folders": {}, "accounts": {
+            "a": {"main": True, "email": "a@example.com", "org": "A"},
+            "b": {"main": False, "email": "b@example.com", "org": "B"},
+            "c": {"main": False, "email": "c@example.com", "org": "C"}}}   # c: signed out, no profile
+        self.patch = mock.patch.multiple(core, MAIN_DIR=self.main, MAIN_JSON=self.main_json, PROFILES=self.prof,
+                                         DATA=os.path.join(self.root, "state"), STATE=os.path.join(self.root, "state", "a.json"),
+                                         running_profiles=lambda: {}, config=lambda: dict(core.DEFAULTS))
+        self.patch.start()
+        self.sleep = mock.patch.object(core.time, "sleep", lambda s: None)
+        self.sleep.start()
+
+    def tearDown(self):
+        self.sleep.stop()
+        self.patch.stop()
+
+    def write(self, path, data):
+        with open(path, "w") as f:
+            self.json.dump(data, f)
+
+    def read(self, path):
+        with open(path) as f:
+            return self.json.load(f)
+
+    def staged(self, email, org, rt="rt-new"):
+        d = core.staging_dir("x")
+        self.write(os.path.join(d, ".credentials.json"), {"claudeAiOauth": {"refreshToken": rt, "refreshTokenExpiresAt": 1}})
+        self.write(os.path.join(d, ".claude.json"), {"oauthAccount": {"emailAddress": email, "organizationName": org}})
+        return d
+
+    def test_due_logins_most_urgent_first(self):
+        due = core.needs_login(self.st)
+        self.assertEqual([(n, s) for n, s, _ in due], [("c", "signed_out"), ("b", "expiring")])
+        self.assertEqual(core.login_state(self.st, "a")[0], "ok")
+        self.assertEqual(core.days_left(2 * 86400 + 5), "2 days")
+        self.assertEqual(core.days_left(3600 * 5), "5 hours")
+        self.assertEqual(core.days_left(-1), "expired")
+
+    def test_the_same_account_replaces_the_old_login(self):
+        d = self.staged("b@example.com", "B")
+        core.install_login(self.st, "b", d)
+        self.assertEqual(self.read(os.path.join(self.prof, "b", ".credentials.json"))["claudeAiOauth"]["refreshToken"], "rt-new")
+        self.assertFalse(os.path.exists(d))
+
+    def test_the_account_in_main_is_renewed_in_place(self):
+        core.install_login(self.st, "a", self.staged("a@example.com", "A"))
+        self.assertEqual(self.read(os.path.join(self.main, ".credentials.json"))["claudeAiOauth"]["refreshToken"], "rt-new")
+        self.assertEqual(self.read(self.main_json)["projects"], {"k": 1})   # the rest of ~/.claude.json stays
+        self.assertFalse(os.path.exists(os.path.join(self.prof, "a")))
+
+    def test_the_wrong_account_keeps_the_old_login(self):
+        d = self.staged("a@example.com", "A")
+        with self.assertRaises(core.VeshaError):
+            core.install_login(self.st, "b", d)
+        self.assertEqual(self.read(os.path.join(self.prof, "b", ".credentials.json"))["claudeAiOauth"]["refreshToken"], "rt-b")
+        self.assertFalse(os.path.exists(d))
+
+    def test_an_unfinished_sign_in_keeps_the_old_login(self):
+        d = core.staging_dir("b")
+        with self.assertRaises(core.VeshaError):
+            core.install_login(self.st, "b", d)
+        self.assertEqual(self.read(os.path.join(self.prof, "b", ".credentials.json"))["claudeAiOauth"]["refreshToken"], "rt-b")
+
+    def test_a_signed_out_account_gets_a_profile(self):
+        core.install_login(self.st, "c", self.staged("c@example.com", "C"))
+        self.assertEqual(core.login_state(self.st, "c")[0], "expiring")   # the staged login's end date is in the past
+        self.assertEqual(self.read(os.path.join(self.prof, "c", ".credentials.json"))["claudeAiOauth"]["refreshToken"], "rt-new")
+
+    def test_the_watcher_says_it_once_per_step(self):
+        warned = {}
+        self.assertEqual(len(watch.login_notices(self.st, warned)), 1)   # b, 2 days left
+        self.assertEqual(watch.login_notices(self.st, warned), [])
+        later = time.time() + 1.5 * 86400   # now under a day: said once more
+        self.assertEqual(len(watch.login_notices(self.st, warned, now=later)), 1)
+        self.assertEqual(watch.login_notices(self.st, warned, now=later), [])
+
 class ResetLabels(unittest.TestCase):
     def iso(self, days, hour=9):
         from datetime import datetime, timedelta

@@ -2,6 +2,12 @@
 
 Newest first. Releases are tags (`vX.Y.Z`) with `VERSION` in `vesha/__init__.py`.
 
+## Unreleased
+
+- **Renewing a login is one step.** A login ends a fixed time after its sign-in (about a month; renewing the access token doesn't move that), and only signing in again extends it. `vesha login` with no name now signs in again every account whose login ends within a week, or that's signed out, soonest first, one browser tab each (the email filled in); `vesha login <name>` does one. In the switcher, `A` does it for the selected account, without leaving it. `vesha list` and the switcher (a yellow `!`, the account's login line, a note on opening) say which logins are due, and the watcher sends one desktop notice 3 days before a login ends and one more the last day.
+- **Signing in again can't lose a login.** The sign-in now runs in an empty staging folder; the new login replaces the old one (in one step, so running sessions just use it from their next message) only once it's the same account. A cancelled sign-in, or another account picked in the browser, keeps the old login as it was. It used to sign in over the old login directly.
+- **Removing the account in `~/.claude` no longer breaks switching.** It used to forget the account but leave its login in `~/.claude`, a login vesha didn't know, so every `vesha switch` refused ("`~/.claude` holds a login vesha doesn't know"). Now `vesha remove` (and `dd` in the switcher) says what will happen first, then asks; once you say yes, the next account that isn't paused (and is signed in) moves into `~/.claude` (running sessions carry on as it from their next message) and the removed account's login is deleted. With no such account, `~/.claude` is signed out, so no account is left signed in there; a later `vesha switch` signs one in. `--force` moves the next account in even while a session runs in its own profile, as with `switch`.
+
 ## v0.7.1 -- 2026-12-20
 
 - **Where automatic switching goes next**: marked with a green `→` everywhere: in the switcher (the account's mark, a `→ NEXT` chip and a line in its overview, and the title: `active work · → next client`), `vesha list` (`→ next`), `vesha usage` (with a key under it), the bar's tooltip; `vesha auto` names it ("next: work (the most room left)"); when every other account is near its limit, it's the one whose limit resets first, and from when. `list --json` gives each account `next` and `next_at`, `auto --json` gives `next` and `next_at` (ekatva shows it on the phone). The same pick the watcher makes (`core.auto_next`).

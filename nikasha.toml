@@ -1,0 +1,25 @@
+# What a release of vesha must pass (the nikasha skill). The tests use throwaway folders, never the real accounts.
+
+[[check]]
+name = "lint"
+run = "ruff check . && shellcheck -S warning install.sh"
+quick = true
+
+[[check]]
+name = "tests"
+run = "python3 -m unittest discover -s tests"
+quick = true
+
+[[check]]
+name = "website is up to date"
+run = "python3 scripts/build-site.py --check"
+quick = true
+
+[[measure]]
+name = "vesha --version"
+run = "python3 -c \"import subprocess,time; t=time.time(); subprocess.run(['bin/vesha','--version'],check=True,stdout=subprocess.DEVNULL); print(round((time.time()-t)*1000))\""
+unit = "ms"
+runs = 7
+max = 400
+worse = 30
+noise = 30

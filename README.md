@@ -164,6 +164,7 @@ mark, `Space Space` every action).
 | `p` | Pause / resume, out of automatic switching (`Space m p`) |
 | `m` | This folder always uses the account (`Space m f`) |
 | `Space a a` | Sign in a new account, right here (see below) |
+| `A` | Refresh the account's login: sign it in again in the browser (the old login stays unless it's the same account) |
 | `cw` | Rename the account (`Space e n`) |
 | `dd` | Remove the account, or the folder rule (asks: `y` says yes; `Space d d`) |
 | `yy` | Copy the account's email (`Space y e`) |
@@ -222,9 +223,10 @@ Every command has `--help` with examples; `vesha help` lists them all.
 | `vesha use <name>` | This terminal only (needs the shell hook) |
 | `vesha auto on\|off` | Automatic switching at the limit |
 | `vesha pause <name>` / `resume` | Keep an account out of automatic switching |
-| `vesha add <name> [email] [--current]` | Sign in a new account (browser, email filled in), or adopt the current one (`login` signs in again) |
+| `vesha add <name> [email] [--current]` | Sign in a new account (browser, email filled in), or adopt the current one |
+| `vesha login [<name>]` | Sign in again every account whose login ends within a week (or is signed out), soonest first; or just `<name>`. The new login replaces the old only once it's the same account; running sessions keep working |
 | `vesha repair` | Fix profiles whose login another tool replaced (`fix`) |
-| `vesha remove <name>` | Forget an account and delete its profile (`rm`) |
+| `vesha remove <name>` | Forget an account and delete its login (`rm`); says what will happen first, then asks. For the account in `~/.claude`, the next one that isn't paused moves in, or with none `~/.claude` is signed out |
 | `vesha rename <old> <new>` | Rename an account (`mv`) |
 | `vesha import cswap` | Bring your claude-swap accounts across |
 | `vesha map <name> [folder]` / `unmap` | Optional folder rules |

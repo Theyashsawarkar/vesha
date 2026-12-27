@@ -164,6 +164,103 @@ def identity(d):
             "login_expires": (cred.get("refreshTokenExpiresAt") or 0) / 1000 or None}
 
 
+EXPIRING_DAYS = 7   # a login this close to its end is "expiring": vesha login signs it in again
+
+
+def login_state(st, name):
+    """("signed_out" | "expiring" | "ok", seconds left or None) for an
+    account's login. A login ends a fixed time after its sign-in (renewing
+    the access token doesn't move that), so only signing in again extends it."""
+    who = identity(profile_dir(st, name))
+    if not who["signed_in"]:
+        return "signed_out", None
+    exp = who["login_expires"]
+    if not exp:
+        return "ok", None
+    left = exp - time.time()
+    return ("expiring" if left < EXPIRING_DAYS * 86400 else "ok"), left
+
+
+def needs_login(st):
+    """The accounts to sign in again, most urgent first: signed out, then the
+    expiring ones by how soon they end. [(name, state, seconds left or None)]"""
+    out = []
+    for n in st["accounts"]:
+        state, left = login_state(st, n)
+        if state != "ok":
+            out.append((n, state, left))
+    return sorted(out, key=lambda x: (x[1] != "signed_out", x[2] or 0))
+
+
+def days_left(left):
+    """Seconds left as words: "2 days", "1 day", "5 hours", "expired"."""
+    if left is None:
+        return "no end date"
+    if left <= 0:
+        return "expired"
+    if left < 86400:
+        h = max(1, int(left // 3600))
+        return f"{h} hour{'s' if h != 1 else ''}"
+    d = max(1, round(left / 86400))
+    return f"{d} day{'s' if d != 1 else ''}"
+
+
+def staging_dir(name):
+    """An empty, private folder for signing `name` in again. The new login
+    lands here first and moves into the account's profile only once it's
+    checked (install_login), so a cancelled sign-in or the wrong account
+    picked in the browser leaves the old login as it was."""
+    d = os.path.join(DATA, "signin", f"{name}-{os.getpid()}-{int(time.time() * 1000)}")
+    os.makedirs(d, mode=0o700)
+    return d
+
+
+def install_login(st, name, staged):
+    """Moves the login signed in to `staged` into `name`'s profile (or
+    ~/.claude for the active account), replacing the old one in one step:
+    running sessions use it from their next request. Refuses, leaving the old
+    login untouched, when the sign-in didn't finish or picked another account.
+    Removes `staged` either way. Returns the identity signed in."""
+    try:
+        a = st["accounts"].get(name)
+        if a is None:
+            raise VeshaError(f"no account called {name}")
+        who = identity(staged)
+        if not who["signed_in"]:
+            raise VeshaError("the sign-in didn't finish: the old login is kept")
+        if a.get("email") and (who["email"], who["org"]) != (a.get("email"), a.get("org")):
+            raise VeshaError(f"that's {who['email']} ({who['org'] or 'no org'}), not {name} ({a['email']}): "
+                             f"the old login is kept; sign in again and pick {a['email']}")
+        for other, o in st["accounts"].items():
+            if other != name and o.get("email") and (o.get("email"), o.get("org")) == (who["email"], who["org"]):
+                raise VeshaError(f"that's {other}'s account ({who['email']}): the old login is kept")
+        d = profile_dir(st, name)
+        if d != MAIN_DIR:
+            link_shared(d, config()["share_history"])
+        dst = os.path.join(d, ".credentials.json")
+        with open(os.path.join(staged, ".credentials.json"), "rb") as f:
+            new_cred = f.read()
+        new_token = _refresh_token(os.path.join(staged, ".credentials.json"))
+
+        def put():
+            tmp = dst + ".vesha-tmp"
+            with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "wb") as f:
+                f.write(new_cred)
+            os.replace(tmp, dst)
+        put()
+        _set_identity(MAIN_JSON if d == MAIN_DIR else os.path.join(d, ".claude.json"),
+                      read_profile_json(staged).get("oauthAccount"))
+        # a session renewing the old token as we swapped would write it back over the new login
+        time.sleep(0.8)
+        if _refresh_token(dst) != new_token:
+            put()
+        a.update(email=who["email"], org=who["org"], plan=who["plan"])
+        save(st)
+        return who
+    finally:
+        shutil.rmtree(staged, ignore_errors=True)
+
+
 def login_copied(d, refresh_token):
     """Whether another profile (or ~/.claude) holds this same login."""
     dirs = [MAIN_DIR] + ([os.path.join(PROFILES, x) for x in os.listdir(PROFILES)] if os.path.isdir(PROFILES) else [])
@@ -397,16 +494,76 @@ def register(st, name, d):
     return who
 
 
-def remove(st, name):
+def remove_successor(st, name):
+    """The account that takes ~/.claude when `name`, the account in it, is
+    removed: the next one after it that isn't paused and is signed in; None
+    when there's none (then ~/.claude is signed out instead)."""
+    names = list(st["accounts"])
+    i = names.index(name) if name in names else -1
+    for k in range(1, len(names) + 1):
+        n = names[(i + k) % len(names)]
+        if n != name and not st["accounts"][n].get("paused") and not st["accounts"][n].get("main") \
+                and os.path.exists(os.path.join(PROFILES, n, ".credentials.json")):
+            return n
+    return None
+
+
+def remove_plan(st, name):
+    """What `vesha remove name` will do, for the warning shown before it asks:
+    (successor or None, [sentence])."""
     a = st["accounts"].get(name)
     if not a:
         raise VeshaError(f"no account called {name}")
     if not a.get("main"):
-        shutil.rmtree(os.path.join(PROFILES, name), ignore_errors=True)
+        return None, [f"its profile and its login ({os.path.join(PROFILES, name).replace(HOME, '~')}) are deleted"]
+    live = running_profiles().get(os.path.realpath(MAIN_DIR), 0)
+    sess = f"{live} running claude session{'s' if live != 1 else ''}"
+    succ = remove_successor(st, name)
+    if succ:
+        return succ, [f"its login is the one in ~/.claude: {succ} (the next account that isn't paused) moves in, "
+                      f"and {name}'s login is deleted",
+                      *([f"{sess} in ~/.claude carr{'ies' if live == 1 else 'y'} on as {succ} from the next message"] if live else [])]
+    return None, ["its login is the one in ~/.claude and no other account can take its place (none, or all paused): "
+                  "~/.claude is signed out, so no account is signed in there",
+                  *([f"{sess} in ~/.claude lose{'s' if live == 1 else ''} {'its' if live == 1 else 'their'} login"] if live else [])]
+
+
+def _sign_out_main():
+    """Deletes the login in ~/.claude (and who it was in ~/.claude.json). A
+    claude renewing that token as it goes would write it back: delete that too."""
+    main_cred = os.path.join(MAIN_DIR, ".credentials.json")
+    for _ in range(2):
+        try:
+            os.remove(main_cred)
+        except FileNotFoundError:
+            pass
+        _set_identity(MAIN_JSON, None)
+        time.sleep(0.8)
+        if not os.path.exists(main_cred):
+            return
+
+
+def remove(st, name, force=False):
+    """Forgets an account and deletes its login. The account in ~/.claude is
+    never just forgotten (its login would stay there, one vesha doesn't know,
+    and every switch would refuse): the next account that isn't paused moves
+    in first (core.activate), or, with none, ~/.claude is signed out."""
+    a = st["accounts"].get(name)
+    if not a:
+        raise VeshaError(f"no account called {name}")
+    if a.get("main"):
+        succ = remove_successor(st, name)
+        if succ:
+            activate(st, succ, force=force)   # name's login moves out to its own profile, deleted below
+        else:
+            _sign_out_main()
+            a["main"] = False
+            st["default"] = None
+    shutil.rmtree(os.path.join(PROFILES, name), ignore_errors=True)
     del st["accounts"][name]
     st["folders"] = {f: n for f, n in st["folders"].items() if n != name}
     if st["default"] == name:
-        st["default"] = next(iter(st["accounts"]), None)
+        st["default"] = next((n for n, x in st["accounts"].items() if x.get("main")), None)
     save(st)
 
 
@@ -1117,10 +1274,12 @@ class SignIn:
     URL = re.compile(r"https://\S+/oauth/authorize\S+")
     ANSI = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b[()][0-9A-B]")
 
-    def __init__(self, st, name, email=""):
+    def __init__(self, st, name, email="", again=False):
         import pty
-        self.name, self.email = name, email.strip()
-        self.dir = new_profile(st, name)
+        self.name, self.email, self.again = name, email.strip(), again
+        if again and name not in st["accounts"]:
+            raise VeshaError(f"no account called {name}")
+        self.dir = staging_dir(name) if again else new_profile(st, name)
         self.raw, self.url, self.code_sent, self.exit = b"", None, False, None
         self.started = time.time()
         args = [real_claude(), "auth", "login", "--claudeai"] + (["--email", self.email] if self.email else [])
@@ -1177,7 +1336,10 @@ class SignIn:
 
     def finish(self, st):
         """Registers the account once the sign-in has ended; raises (and removes
-        the half-made profile) if it didn't work or picked an existing account."""
+        the half-made profile) if it didn't work or picked an existing account.
+        Signing in again, it installs the new login (install_login)."""
+        if self.again:
+            return install_login(st, self.name, self.dir)
         try:
             return register(st, self.name, self.dir)
         except VeshaError:
