@@ -891,6 +891,27 @@ class NothingLost(unittest.TestCase):
                                     lambda: self.assertEqual(self.where(), {"a": "rt-a", "b": "rt-b"}))
                 self.assertEqual(self.where(), {"a": "rt-a", "b": "rt-b"})
 
+    def test_two_logins_that_end_together_and_one_is_renewed(self):
+        """Which one was renewed is told by the nearer end. Within a second it can't be told: then nothing is lost."""
+        for apart in (0, 400, 3000, 9000):
+            for renews in (self.main, os.path.join(self.prof, "b")):
+                self.tearDown()
+                self.setUp()
+                renews = self.main if renews.endswith(".claude") else os.path.join(self.prof, "b")
+                for d, end in ((self.main, 4102444800000), (os.path.join(self.prof, "b"), 4102444800000 + apart)):
+                    c = core.read_credentials(d)
+                    c["claudeAiOauth"]["refreshTokenExpiresAt"] = end
+                    core.write_private(os.path.join(d, ".credentials.json"), c)
+
+                def check(apart=apart):
+                    got = {n: (rt or "").rstrip("+") for n, rt in self.where().items()}
+                    if apart >= 1000:
+                        self.assertEqual(got, {"a": "rt-a", "b": "rt-b"})
+                    places = [self.main] + [os.path.join(self.prof, n) for n in os.listdir(self.prof)]
+                    disk = {(core._refresh_token(os.path.join(d, ".credentials.json")) or "").rstrip("+") for d in places}
+                    self.assertLessEqual({"rt-a", "rt-b"}, disk)
+                self.cut_everywhere(lambda: core.activate(core.load(), "b"), check, lambda renews=renews: self.renew(renews), sane=False)
+
     def test_automatic_switching_passes_over_a_login_that_has_ended(self):
         self.login(os.path.join(self.prof, "c"), "c")
         st = core.load()
@@ -899,6 +920,11 @@ class NothingLost(unittest.TestCase):
         room = {n: {"five_hour": {"pct": p, "resets_at": None}} for n, p in (("a", 99), ("b", 1), ("c", 50))}
         self.assertEqual(core.auto_next(st, room), ("c", None))
         self.assertEqual(core.next_account(st), "c")
+        self.login(os.path.join(self.prof, "b"), "b")   # its tokens are still there, but its day is past
+        c = core.read_credentials(os.path.join(self.prof, "b"))
+        c["claudeAiOauth"]["refreshTokenExpiresAt"] = 1000
+        core.write_private(os.path.join(self.prof, "b", ".credentials.json"), c)
+        self.assertEqual(core.auto_next(st, room), ("c", None))
 
     def test_the_active_login_has_ended(self):
         for act, left in ((lambda: core.activate(core.load(), "b"), {"a": None, "b": "rt-b"}),

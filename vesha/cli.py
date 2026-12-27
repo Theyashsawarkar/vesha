@@ -299,7 +299,7 @@ def cmd_switch(ctx):
     else:
         name = core.next_account(st)
         if not name:
-            raise VeshaError("every other account is paused: name the one you want (vesha switch <name>)")
+            raise VeshaError("every other account is paused or signed out: name the one you want (vesha switch <name>)")
     old = core.activate(st, name, force="--force" in ctx.flags)
     notify_bar()
     a = st["accounts"][name]
@@ -446,7 +446,7 @@ def cmd_auto(ctx):
                 + (c(f"  (every account is near its limit: {nxt[0]}'s resets first, {core.resets_in(core._iso(nxt[1]))[1]})", "dim")
                    if nxt[1] else c("  (the most room left)", "dim")))
     elif state and len(names) > 1:
-        ui.note("next: none (every other account is paused or near its limit)")
+        ui.note("next: none (every other account is paused, signed out or near its limit)")
     if state and not service_active():
         ui.warn("the watcher isn't running: vesha service install")
     return 0

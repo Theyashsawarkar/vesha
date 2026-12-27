@@ -439,12 +439,22 @@ def _ends(cred):
     return ((cred or {}).get("claudeAiOauth") or {}).get("refreshTokenExpiresAt") or 0
 
 
-def _telling_apart(a, b):
-    """_same_login for a switch between a and b. Two accounts signed in within
-    the same seconds end within the same seconds: there only the token tells."""
-    if _token(a) and _token(b) and _ends(a) and _ends(b) and abs(_ends(a) - _ends(b)) < 12000:
-        return lambda x, y: bool(_token(x)) and _token(x) == _token(y)
-    return _same_login
+def _whose(new, old, new_id=None):
+    """For a switch from `old` to `new`: tells which of the two credentials
+    found somewhere are ("new", "old" or None), renewed or not. The token
+    says it; else the day it ends. Two accounts signed in one right after the
+    other end within seconds: then the nearer end. Within one second that
+    can't tell either, and it's no guess: None, unless the folder already
+    names the new account (`who`), which is written after its login."""
+    def whose(cred, who=None):
+        for side, login in (("new", new), ("old", old)):
+            if _token(cred) and _token(cred) == _token(login):
+                return side
+        off = {side: abs(_ends(cred) - _ends(login)) for side, login in (("new", new), ("old", old)) if _same_login(cred, login)}
+        if len(off) == 2 and abs(off["new"] - off["old"]) < 1000:
+            return "new" if who and who == new_id else None
+        return min(off, key=off.get) if off else None
+    return whose
 
 
 def _swap_note():
@@ -477,23 +487,24 @@ def _finish_swap(st=None):
     active = next((n for n, a in accs.items() if a.get("main")), None)
     if name in accs and active != name:   # (else it was done, up to forgetting it)
         src, dst = os.path.join(PROFILES, name), os.path.join(PROFILES, main) if main else None
-        here = read_credentials(MAIN_DIR)
-        same = _telling_apart(p["new"], p["old"])
-        files = [c for c in (here, read_credentials(src), read_credentials(dst) if dst else None) if c]
+        whose = _whose(p["new"], p["old"], p["new_id"])
+        found = {d: read_credentials(d) for d in (MAIN_DIR, src, dst) if d}
+        side = {d: whose(c, read_profile_json(d).get("oauthAccount")) for d, c in found.items()}
+        if _token(found[src]):
+            side[src] = "new"   # its own folder, which nothing has moved yet
+        here = found[MAIN_DIR]
 
-        def latest(login):
+        def latest(which, noted):
             """The login as it is now: the last renewed of the files that hold it, else the note's."""
-            return max((c for c in files if same(c, login)), default=login,
+            return max((found[d] for d in found if side[d] == which), default=noted,
                        key=lambda c: (c.get("claudeAiOauth") or {}).get("expiresAt") or 0)
-        new, old = latest(p["new"]), latest(p["old"]) if p["old"] else None
-        if active != main or (_token(here) and not same(here, new) and not same(here, old)):
+        new, old = latest("new", p["new"]), latest("old", p["old"])
+        if active != main or (_token(here) and not side[MAIN_DIR]):
             # Something else switched since (an older vesha, a /login): only see that neither login is gone. Each goes to
             # its own profile, the incoming one first: it may sit in the folder that became the other's.
-            for n, login, who in ((name, new, p["new_id"]), (main, old, p["old_id"])):
-                d = os.path.join(PROFILES, n or "")
-                there = read_credentials(d) if n else None
-                if n in accs and _token(login) and not same(here, login) and not same(there, login) \
-                        and (not _token(there) or same(there, new)):   # (a newer sign-in there stays)
+            for n, d, which, login, who in ((name, src, "new", new, p["new_id"]), (main, dst, "old", old, p["old_id"])):
+                if n in accs and _token(login) and which not in (side[MAIN_DIR], side[d]) \
+                        and (not _token(found[d]) or side[d] == "new"):   # (a newer sign-in there stays)
                     os.makedirs(d, mode=0o700, exist_ok=True)
                     write_private(os.path.join(d, ".credentials.json"), login)
                     _set_identity(os.path.join(d, ".claude.json"), who)
@@ -510,7 +521,7 @@ def _finish_swap(st=None):
                 elif os.path.exists(os.path.join(dst, ".credentials.json")):
                     os.remove(os.path.join(dst, ".credentials.json"))
                 _set_identity(os.path.join(dst, ".claude.json"), p["old_id"])
-            if not same(here, new):   # replaced in one step, so a running claude never reads half a login
+            if side[MAIN_DIR] != "new":   # replaced in one step, so a running claude never reads half a login
                 os.makedirs(MAIN_DIR, exist_ok=True)
                 write_private(os.path.join(MAIN_DIR, ".credentials.json"), new)
             _set_identity(MAIN_JSON, p["new_id"])
@@ -580,7 +591,7 @@ def activate(st, name, force=False):
     # written it over the new login: put things right if so
     time.sleep(0.8)
     now = read_credentials(MAIN_DIR)
-    if now is not None and not _telling_apart(new_cred, old_cred)(now, new_cred):
+    if now is not None and _whose(new_cred, old_cred)(now) != "new":
         if _token(now):   # the old account, renewed: that's the copy to keep. (Emptied: it could not be renewed.)
             write_private(os.path.join(dst, ".credentials.json"), now)
         write_private(main_cred, new_cred)
@@ -1101,7 +1112,7 @@ def resets_in(iso):
 
 def can_take_over(st, name):
     """Not paused, and signed in: a login that has ended can't be switched to."""
-    return not st["accounts"][name].get("paused") and bool(_token(read_credentials(profile_dir(st, name))))
+    return not st["accounts"][name].get("paused") and login_state(st, name)[0] != "signed_out"
 
 
 def best_alternative(st, use, exclude):
