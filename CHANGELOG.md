@@ -2,7 +2,7 @@
 
 Newest first. Releases are tags (`vX.Y.Z`) with `VERSION` in `vesha/__init__.py`.
 
-## Unreleased
+## v0.8.0 -- 2026-12-27
 
 - **Renewing a login is one step.** A login ends a fixed time after its sign-in (about a month; renewing the access token doesn't move that), and only signing in again extends it. `vesha login` with no name now signs in again every account whose login ends within a week, or that's signed out, soonest first, one browser tab each (the email filled in); `vesha login <name>` does one. In the switcher, `A` does it for the selected account, without leaving it. `vesha list` and the switcher (a yellow `!`, the account's login line, a note on opening) say which logins are due, and the watcher sends one desktop notice 3 days before a login ends and one more the last day.
 - **Signing in again can't lose a login.** The sign-in now runs in an empty staging folder; the new login replaces the old one (in one step, so running sessions just use it from their next message) only once it's the same account. A cancelled sign-in, or another account picked in the browser, keeps the old login as it was. It used to sign in over the old login directly.
