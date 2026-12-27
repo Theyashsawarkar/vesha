@@ -35,5 +35,7 @@ after: a switch in between and another account's only login was overwritten or d
 - For as long as a switch takes, both logins are also in `swap.json`.
 - A full disk can keep a switch unfinished. Reading, and starting `claude`, go on; switching waits for room.
 - An account whose login has ended can be left or removed; it can't be switched to before `vesha login`.
+- What isn't covered: two logins that end within a second or two of each other, when Claude renews the incoming one in the
+  0.8 s right after a switch (it's taken for the old one, as in every version before).
 - What isn't covered: an older vesha (before 0.8.0) switching at the same second as this one: it knows no lock.
 - The tests cut switching, renewing and removing off before each change on disk (`NothingLost`).
